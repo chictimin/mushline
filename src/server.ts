@@ -467,6 +467,25 @@ function nullable(v: unknown): string | null {
   return typeof v === "string" ? v : null;
 }
 
+/* S14. 종료 신호를 받으면 진행 중인 CLI 자식 그룹을 SIGKILL로 정리하고 바로 종료한다.
+   정상 완료된 호출의 그룹은 runCli의 finally에서 빠져 있어 대상이 아니다. */
+const activeChildGroups = new Set<number>();
+let shuttingDown = false;
+function handleShutdown(sig: NodeJS.Signals): void {
+  if (shuttingDown) return;
+  shuttingDown = true;
+  for (const pid of [...activeChildGroups]) {
+    try {
+      process.kill(-pid, "SIGKILL");
+    } catch {}
+  }
+  activeChildGroups.clear();
+  process.exit(sig === "SIGINT" ? 130 : sig === "SIGHUP" ? 129 : 143);
+}
+process.on("SIGINT", () => handleShutdown("SIGINT"));
+process.on("SIGTERM", () => handleShutdown("SIGTERM"));
+process.on("SIGHUP", () => handleShutdown("SIGHUP"));
+
 async function runCli(
   args: string[],
   timeoutMs = CLI_TIMEOUT_MS,
@@ -482,6 +501,7 @@ async function runCli(
     detached: true,
     ...(env !== undefined ? { env } : {}),
   });
+  if (typeof proc.pid === "number") activeChildGroups.add(proc.pid);
   const outChunks: Uint8Array[] = [];
   const errChunks: Uint8Array[] = [];
   const outReader = proc.stdout.getReader();
@@ -539,6 +559,7 @@ async function runCli(
       code: exitedCode ?? -1,
     };
   } finally {
+    activeChildGroups.delete(proc.pid);
     clearTimeout(termTimer);
     clearTimeout(killTimer);
     try {
