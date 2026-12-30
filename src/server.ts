@@ -29,6 +29,11 @@ const POLL_MS = 200; // events_v 폴링 (PRD §7)
 const AGENT_POLL_MS = 2000; // hcom list --json 호출
 const HEARTBEAT_MS = 15_000; // SCHEMA §1 — 변화가 없어도 무조건 나간다
 const CLI_TIMEOUT_MS = 5000;
+const CLI_KILL_GRACE_MS = 1000; // S12. SIGTERM 뒤 SIGKILL까지의 유예.
+
+const AGENT_SCHEDULE_MIN_MS = 500; // S4. DB 이벤트 유발 pollAgents 의 최소 간격(쓰로틀+뒤따르는 1회).
+const CMUX_FAIL_LIMIT = 5; // S1. 연속 실패가 이 값에 닿으면 focusable 만 끄고 그룹은 마지막 성공본을 유지한다.
+const CLI_FAIL_KEEP_UNTIL = 3; // S6. hcom list 연속 실패가 이 횟수에 닿으면 DB 폴백으로 넘어간다.
 
 const ACTIVITY_BUFFER_MAX = 200; // SCHEMA §3-9
 const MESSAGE_BUFFER_MAX = 200;
@@ -63,6 +68,8 @@ interface Agent {
   workspaceLabel: string | null;
   unreadCount: number;
   lastEventAt: string | null;
+  /** S8. 이 status 가 시작된 시각(ISO). UI 정렬 전용 — 처음 본 에이전트는 그때의 lastEventAt, 이후 status 변동 확인 시각으로만 갱신한다. */
+  statusSince: string | null;
   /** R6. pane_id 가 직전 poll 의 tree 에 surface 또는 workspace 로 있으면 true. */
   focusable: boolean;
 }
@@ -115,6 +122,8 @@ const seqOf = (id: string) => Number(id.slice(startedAt.length + 1)) || 0;
 // ── 상태 ────────────────────────────────────────────────────────────────────
 let agents: Agent[] = [];
 let agentsKey = ""; // 변화 감지용
+/** S6. hcom list 연속 실패 횟수. 성공하면 0으로 리셋한다. */
+let cliFailStreak = 0;
 const activities: Activity[] = [];
 const messages: Message[] = [];
 
@@ -124,8 +133,14 @@ let health: Health = { ok: false, source: "none", reason: "기동 중" };
 
 /** events_v 에서 마지막으로 본 행. */
 let lastRowId = 0;
+/** S7. 기동 seed 완료 여부. 늦게 열린 DB 는 seed 후 이어 읽어 전체 이력 재생을 막는다. */
+let dbSeeded = false;
 /** 에이전트별 마지막 이벤트 시각 (Agent.lastEventAt 계산용). DB 이벤트에서 온다. */
 const lastEventAt = new Map<string, string>();
+/** S5. DB 보충 조회를 이미 한 이름. 매 poll 반복 조회를 막는다(실제 DB 는 500MB 규모). */
+const lastEventLookupDone = new Set<string>();
+/** S8. 이름별 {status, since}. 목록에서 사라진 이름은 pollAgentsOnce 가 지운다(돌아오면 처음 본 것으로). */
+const statusSinceMap = new Map<string, { status: AgentStatus; since: string | null }>();
 /** 부록 A 순번 6 격리 큐 (SCHEMA §3-12). 화면이 아니라 stderr 로 낸다. */
 let isolatedCount = 0;
 
@@ -214,14 +229,19 @@ type Row = {
 };
 
 function openDb(): boolean {
+  let handle: Database | null = null;
   try {
     // mode=ro — 쓰기 가능성을 URI 수준에서 닫는다 (SCHEMA §3-7).
-    const handle = new Database(`file:${DB_PATH}?mode=ro`, { readonly: true });
+    handle = new Database(`file:${DB_PATH}?mode=ro`, { readonly: true });
     handle.query("SELECT 1 FROM events_v LIMIT 1").get(); // 열리는 것과 읽히는 것은 다르다
     db = handle;
     dbError = null;
     return true;
   } catch (e) {
+    // S10. 실패하면 열었던 핸들을 닫는다. 안 닫으면 재시도마다 핸들이 쌓인다.
+    try {
+      handle?.close();
+    } catch {}
     db = null;
     dbError = e instanceof Error ? e.message : String(e);
     return false;
@@ -329,8 +349,13 @@ function ingest(row: Row, push: boolean) {
  * 메시지는 보낸 쪽이나 받은 쪽(delivered_to·mentions) 중 하나라도 살아 있거나, **최근 24시간** 안이면
  * 싣는다. 살아 있는 에이전트끼리 대화가 없으면 로그 탭이 통째로 비기 때문이다.
  */
-function seedBuffers(alive: Set<string>) {
-  if (!db) return;
+/** S9. 성공하면 true. 실패하면 false 를 돌려 호출자가 완료로 치지 않고 다음 주기에 다시 seed 한다. */
+function seedBuffers(alive: Set<string>): boolean {
+  if (!db) return false;
+  // 재시도 시 직전 시도의 부분 이력이 중복으로 실리지 않게 비우고 시작한다.
+  // seed 성공 전에는 이어 읽기가 막혀 있어 버퍼에는 seed 시도분만 들어 있다.
+  activities.length = 0;
+  messages.length = 0;
   try {
     const names = [...alive];
     const ph = names.map(() => "?").join(",");
@@ -361,25 +386,65 @@ function seedBuffers(alive: Set<string>) {
     for (const r of [...acts, ...msgs].sort((a, b) => a.id - b.id)) ingest(r, false);
     const max = db.query("SELECT MAX(id) AS m FROM events_v").get() as { m: number | null };
     lastRowId = max?.m ?? 0;
+    // S11. 늦은 seed가 끝나면 이미 접속한 브라우저에도 이력을 전달한다.
+    // (신규 접속자는 eventsResponse가 버퍼를 재생하므로, 기동 seed 때는 접속자가 없어 무동작이다.)
+    const backlog = [
+      ...activities.map((a) => ["activity", a] as const),
+      ...messages.map((m) => ["message", m] as const),
+    ].sort((x, y) => seqOf(x[1].id) - seqOf(y[1].id));
+    for (const [event, payload] of backlog) broadcast(event, { v: SCHEMA_V, ...payload });
+    return true;
   } catch (e) {
     dbError = e instanceof Error ? e.message : String(e);
+    return false;
   }
 }
 
+/** 살아 있는 이름 집합: 현재 agents + DB instances. seedBuffers(S7 늦은 seed 포함) 공용. */
+function aliveNames(): Set<string> {
+  const alive = new Set(agents.map((a) => a.name));
+  if (db) {
+    try {
+      for (const r of db.query("SELECT name FROM instances").all() as Array<{ name: unknown }>) {
+        if (typeof r.name === "string" && r.name) alive.add(r.name);
+      }
+    } catch {}
+  }
+  return alive;
+}
+
 function pollDb() {
-  if (!db && !openDb()) {
+  if (!dbSeeded) {
+    // S7·S9. seed에 성공하기 전에는 이어 읽기를 시작하지 않는다(전체 이력 재생 금지).
+    // 실패하면 완료로 표시하지 않고 다음 주기에 다시 seed 한다.
+    if (!db && !openDb()) {
+      recomputeHealth();
+      return;
+    }
+    if (seedBuffers(aliveNames())) dbSeeded = true;
     recomputeHealth();
     return;
+  }
+  if (!db) {
+    if (!openDb()) {
+      recomputeHealth();
+      return;
+    }
+    // seed 완료 뒤 다시 여는 경우(S7): lastRowId부터 이어 읽는다.
   }
   try {
     const rows = db!
       .query(`SELECT ${ROW_COLS} FROM events_v WHERE id > ? ORDER BY id LIMIT 500`)
       .all(lastRowId) as Row[];
+    let sawStatusOrLife = false;
     for (const r of rows) {
       lastRowId = Math.max(lastRowId, r.id);
+      if (r.type === "status" || r.type === "life") sawStatusOrLife = true;
       ingest(r, true);
     }
     dbError = null;
+    // S4. status/life 새 이벤트가 읽히면 에이전트 목록 조회를 앞당겨 예약한다.
+    if (sawStatusOrLife) schedulePollAgents();
   } catch (e) {
     dbError = e instanceof Error ? e.message : String(e);
     try {
@@ -399,27 +464,107 @@ function nullable(v: unknown): string | null {
   return typeof v === "string" ? v : null;
 }
 
+/* S14. 종료 신호를 받으면 진행 중인 CLI 자식 그룹을 SIGKILL로 정리하고 바로 종료한다.
+   정상 완료된 호출의 그룹은 runCli의 finally에서 빠져 있어 대상이 아니다. */
+const activeChildGroups = new Set<number>();
+let shuttingDown = false;
+function handleShutdown(sig: NodeJS.Signals): void {
+  if (shuttingDown) return;
+  shuttingDown = true;
+  for (const pid of [...activeChildGroups]) {
+    try {
+      process.kill(-pid, "SIGKILL");
+    } catch {}
+  }
+  activeChildGroups.clear();
+  process.exit(sig === "SIGINT" ? 130 : sig === "SIGHUP" ? 129 : 143);
+}
+process.on("SIGINT", () => handleShutdown("SIGINT"));
+process.on("SIGTERM", () => handleShutdown("SIGTERM"));
+process.on("SIGHUP", () => handleShutdown("SIGHUP"));
+
 async function runCli(
   args: string[],
   timeoutMs = CLI_TIMEOUT_MS,
   bin = HCOM_BIN,
   env?: Record<string, string | undefined>,
 ) {
+  /* S12. 제한 시간이 지나면 SIGTERM, 짧은 유예 뒤 SIGKILL을 그룹 전체에 보낸다.
+     자식은 detached로 자기 프로세스 그룹을 가지므로, 손자가 stdout을 잡고 있어도
+     그룹을 죽이고 읽기를 취소해 반드시 시간 안에 실패로 돌아온다. */
   const proc = Bun.spawn([bin, ...args], {
     stdout: "pipe",
     stderr: "pipe",
+    detached: true,
     ...(env !== undefined ? { env } : {}),
   });
-  const timer = setTimeout(() => proc.kill(), timeoutMs);
+  if (typeof proc.pid === "number") activeChildGroups.add(proc.pid);
+  const outChunks: Uint8Array[] = [];
+  const errChunks: Uint8Array[] = [];
+  const outReader = proc.stdout.getReader();
+  const errReader = proc.stderr.getReader();
+  const drain = async (reader: ReadableStreamDefaultReader<Uint8Array>, chunks: Uint8Array[]) => {
+    try {
+      for (;;) {
+        const r = await reader.read();
+        if (r.done) break;
+        if (r.value) chunks.push(r.value);
+      }
+    } catch {}
+  };
+  const outDone = drain(outReader, outChunks);
+  const errDone = drain(errReader, errChunks);
+  const killGroup = (sig: NodeJS.Signals) => {
+    try {
+      process.kill(-proc.pid, sig);
+      return;
+    } catch {}
+    try {
+      proc.kill(sig);
+    } catch {}
+  };
+  let exitedCode: number | null = null;
+  const exitedP = proc.exited.then((c) => {
+    exitedCode = c;
+    return c;
+  });
+  const termTimer = setTimeout(() => {
+    if (exitedCode === null) killGroup("SIGTERM");
+  }, timeoutMs);
+  const killTimer = setTimeout(() => {
+    killGroup("SIGKILL");
+    try {
+      void outReader.cancel();
+    } catch {}
+    try {
+      void errReader.cancel();
+    } catch {}
+  }, timeoutMs + CLI_KILL_GRACE_MS);
+  let drainsDone = false;
+  void Promise.allSettled([outDone, errDone]).then(() => {
+    drainsDone = true;
+  });
   try {
-    const [stdout, stderr, code] = await Promise.all([
-      new Response(proc.stdout).text(),
-      new Response(proc.stderr).text(),
-      proc.exited,
-    ]);
-    return { stdout, stderr, code };
+    await Promise.race([exitedP, Bun.sleep(timeoutMs + CLI_KILL_GRACE_MS + 250)]);
+    // 자식이 죽어도 손자가 파이프를 잡고 있을 수 있으므로 더 기다리지 않고 그룹을 정리한다(S12).
+    await Promise.race([Promise.allSettled([outDone, errDone]), Bun.sleep(250)]);
+    if (!drainsDone) killGroup("SIGKILL");
+    const dec = new TextDecoder();
+    return {
+      stdout: dec.decode(Buffer.concat(outChunks)),
+      stderr: dec.decode(Buffer.concat(errChunks)),
+      code: exitedCode ?? -1,
+    };
   } finally {
-    clearTimeout(timer);
+    activeChildGroups.delete(proc.pid);
+    clearTimeout(termTimer);
+    clearTimeout(killTimer);
+    try {
+      void outReader.cancel();
+    } catch {}
+    try {
+      void errReader.cancel();
+    } catch {}
   }
 }
 
@@ -449,8 +594,59 @@ async function runCmuxFocusStep(args: string[]) {
  * 역산값은 "마지막 행동 시각"이 아니라 "지금으로부터 얼마 전"의 재구성이므로, 모르면
  * 지어내지 않고 null 을 낸다 (SCHEMA §3-6).
  */
+/**
+ * S5·S13. seed 이력이 닿지 않은 살아 있는 에이전트는 DB에서 마지막 이벤트를 1회만 읽어 채운다.
+ * 조회가 성공한 이름(없었던 경우 포함)만 완료로 표시하고, 예외로 실패하면 완료로 표시하지 않고
+ * 다음 폴링에서 다시 조회한다.
+ */
 function deriveLastEventAt(name: string): string | null {
-  return lastEventAt.get(name) ?? null;
+  const hit = lastEventAt.get(name);
+  if (hit) return hit;
+  // 조회한 이름(없었던 경우 포함)은 다시 묻지 않는다 — 이후 이벤트는 pollDb 의 ingest 가 맵에 넣는다.
+  if (db && !lastEventLookupDone.has(name)) {
+    try {
+      const row = db
+        .query("SELECT MAX(timestamp) AS ts FROM events_v WHERE instance = ?")
+        .get(name) as { ts: string | number | null } | null;
+      lastEventLookupDone.add(name);
+      if (row && row.ts !== null && row.ts !== undefined) {
+        const at = iso(row.ts);
+        lastEventAt.set(name, at);
+        return at;
+      }
+      return null;
+    } catch (e) {
+      console.error(`[mushline] lastEventAt DB 조회 실패 (${name}): ${e instanceof Error ? e.message : String(e)}`);
+      return null;
+    }
+  }
+  return null;
+}
+
+/**
+ * S8. 처음 본 에이전트는 그때의 lastEventAt 으로 고정하고, 이후 status 값이 바뀐 것을
+ * 확인한 시각으로만 갱신한다. 같은 status 에서 이벤트가 더 와도 값은 그대로다.
+ */
+function statusSinceFor(
+  name: string,
+  status: AgentStatus,
+  lastEventAtVal: string | null,
+): string | null {
+  const entry = statusSinceMap.get(name);
+  if (!entry) {
+    statusSinceMap.set(name, { status, since: lastEventAtVal });
+    return lastEventAtVal;
+  }
+  if (entry.status !== status) {
+    entry.status = status;
+    entry.since = new Date().toISOString();
+    return entry.since;
+  }
+  /* S13 확정. null로 시작한 것은 상태가 그대로일 때 lastEventAt이 처음 생기면 어느 경로로 왔든 한 번 채운다. */
+  if (entry.since === null && lastEventAtVal !== null) {
+    entry.since = lastEventAtVal;
+  }
+  return entry.since;
 }
 
 /**
@@ -461,7 +657,8 @@ function deriveLastEventAt(name: string): string | null {
  * 같은 surface UUID 가 서로 다른 그룹의 워크스페이스에 나오면 공유 dock 으로 보고
  * 맵에서 제외한다. 같은 그룹 안에서의 중복은 유지한다.
  * 워크스페이스 제목은 쓰지 않는다 — 에이전트 상태에 따라 계속 바뀐다.
- * cmux 는 선택 의존이라 없거나 실패하면 빈 맵이고 health 에 넣지 않는다.
+ * cmux 는 선택 의존이라 health 에 넣지 않는다. 조회·파싱이 실패하면 마지막 성공본의
+ * 그룹을 유지한다(S1). 성공한 적이 없으면 빈 맵이라 directory 로 묶인다.
  * 덤으로 tree 안의 surface·workspace id 집합도 같이 낸다(R6 focusable 근거).
  */
 /** cmux tree 1회 읽기의 결과. focusable(R6)과 /focus 해석(R2)이 함께 쓴다. */
@@ -474,79 +671,165 @@ interface CmuxSnap {
 /** /focus 해석용. 이름 → launch_context.pane_id. pollAgents 가 전량 갱신한다. */
 let agentPaneIds = new Map<string, string | null>();
 
+/** S1·S2 상태. 마지막 성공 스냅샷(그룹 유지 근거)과 연속 실패 횟수, 창별 그룹 캐시. */
+let cmuxLastGood: CmuxSnap | null = null;
+let cmuxFailStreak = 0;
+/** 창 키(window id, 없으면 ref) → 직전 성공의 workspace id → 그룹 이름. 닫힌 창은 버린다(S2). */
+const windowGroupCache = new Map<string, Map<string, string>>();
+
+/** tree 실패·파싱 실패 시. 마지막 성공 그룹은 유지하고, 연속 5회부터 focusable 만 끈다(S1). */
+function cmuxFailureSnap(): CmuxSnap {
+  cmuxFailStreak++;
+  if (!cmuxLastGood) return { groups: new Map<string, string>(), surfaces: new Set<string>(), workspaces: new Set<string>() };
+  if (cmuxFailStreak >= CMUX_FAIL_LIMIT) {
+    return { groups: cmuxLastGood.groups, surfaces: new Set<string>(), workspaces: new Set<string>() };
+  }
+  return cmuxLastGood;
+}
+
 async function cmuxSnapshot(): Promise<CmuxSnap> {
+  let treeRes: { stdout: string; stderr: string; code: number };
+  try {
+    treeRes = await runCli(["--id-format", "both", "tree", "--all", "--json"], CLI_TIMEOUT_MS, CMUX_BIN);
+  } catch {
+    return cmuxFailureSnap();
+  }
+  if (treeRes.code !== 0) return cmuxFailureSnap();
+  let tree: { windows?: Array<Record<string, unknown>> };
+  try {
+    tree = JSON.parse(treeRes.stdout) as { windows?: Array<Record<string, unknown>> };
+  } catch {
+    return cmuxFailureSnap();
+  }
+  if (!tree || !Array.isArray(tree.windows)) return cmuxFailureSnap();
+
   const out = new Map<string, string>();
   const surfaces = new Set<string>();
   const workspaces = new Set<string>();
-  const snap = (): CmuxSnap => ({ groups: out, surfaces, workspaces });
-  try {
-    const [treeRes, groupRes] = await Promise.all([
-      runCli(["--id-format", "both", "tree", "--all", "--json"], CLI_TIMEOUT_MS, CMUX_BIN),
-      runCli(["workspace-group", "list", "--json"], CLI_TIMEOUT_MS, CMUX_BIN),
-    ]);
-    if (treeRes.code !== 0 || groupRes.code !== 0) return snap();
-    const tree = JSON.parse(treeRes.stdout) as { windows?: Array<{ workspaces?: Array<Record<string, unknown>> }> };
-    const idOfRef = new Map<string, string>();
-    const wsById = new Map<string, Record<string, unknown>>();
-    for (const win of tree.windows ?? []) {
-      for (const ws of win.workspaces ?? []) {
-        const id = nullable(ws.id), ref = nullable(ws.ref);
-        if (id && ref) idOfRef.set(ref, id);
-        if (id) {
-          wsById.set(id, ws);
-          workspaces.add(id);
-        }
-        if (ws && Array.isArray(ws.panes)) {
-          for (const pane of ws.panes as Array<Record<string, unknown>>) {
-            if (!pane || !Array.isArray(pane.surfaces)) continue;
-            for (const s of pane.surfaces as Array<Record<string, unknown>>) {
-              const sid = nullable(s.id);
-              if (sid) surfaces.add(sid);
-            }
+  const wsById = new Map<string, Record<string, unknown>>();
+  interface WinInfo {
+    key: string | null;
+    idOfRef: Map<string, string>;
+    wsIds: Set<string>;
+  }
+  const wins: WinInfo[] = [];
+  for (const win of tree.windows) {
+    // S2. 창 식별자는 tree 의 window id(--id-format both). 구 fixture 처럼 id 가 없으면 ref 로 잇는다.
+    const info: WinInfo = { key: nullable(win.id) ?? nullable(win.ref), idOfRef: new Map(), wsIds: new Set() };
+    const wss = Array.isArray(win.workspaces) ? (win.workspaces as Array<Record<string, unknown>>) : [];
+    for (const ws of wss) {
+      const id = nullable(ws.id), ref = nullable(ws.ref);
+      if (id && ref) info.idOfRef.set(ref, id);
+      if (id) {
+        wsById.set(id, ws);
+        workspaces.add(id);
+        info.wsIds.add(id);
+      }
+      if (ws && Array.isArray(ws.panes)) {
+        for (const pane of ws.panes as Array<Record<string, unknown>>) {
+          if (!pane || !Array.isArray(pane.surfaces)) continue;
+          for (const s of pane.surfaces as Array<Record<string, unknown>>) {
+            const sid = nullable(s.id);
+            if (sid) surfaces.add(sid);
           }
         }
       }
     }
-    const groups = JSON.parse(groupRes.stdout) as { groups?: Array<Record<string, unknown>> };
-    const wsGroup = new Map<string, string>();
-    for (const g of groups.groups ?? []) {
-      const name = nullable(g.name);
-      if (!name || !Array.isArray(g.member_workspace_refs)) continue;
-      for (const ref of g.member_workspace_refs) {
-        const id = typeof ref === "string" ? idOfRef.get(ref) : undefined;
-        if (id) {
-          out.set(id, name);
-          wsGroup.set(id, name);
-        }
+    wins.push(info);
+  }
+
+  // S2. 그룹은 tree 의 모든 창에 대해 --window <창 id> 로 조회해 합친다.
+  const groupResults = await Promise.all(
+    wins.map(async (w) => {
+      if (!w.key) return { win: w, resolved: null as Map<string, string> | null };
+      let res: { stdout: string; stderr: string; code: number };
+      try {
+        res = await runCli(["workspace-group", "list", "--window", w.key, "--json"], CLI_TIMEOUT_MS, CMUX_BIN);
+      } catch {
+        return { win: w, resolved: null };
       }
-    }
-    const surfaceGroups = new Map<string, Set<string>>();
-    for (const [wsId, name] of wsGroup) {
-      const ws = wsById.get(wsId);
-      if (!ws || !Array.isArray(ws.panes)) continue;
-      for (const pane of ws.panes as Array<Record<string, unknown>>) {
-        if (!pane || !Array.isArray(pane.surfaces)) continue;
-        for (const s of pane.surfaces as Array<Record<string, unknown>>) {
-          const sid = nullable(s.id);
-          if (!sid) continue;
-          let owners = surfaceGroups.get(sid);
-          if (!owners) {
-            owners = new Set<string>();
-            surfaceGroups.set(sid, owners);
+      if (res.code !== 0) return { win: w, resolved: null };
+      try {
+        const groups = JSON.parse(res.stdout) as { groups?: Array<Record<string, unknown>> };
+        const resolved = new Map<string, string>();
+        for (const g of groups.groups ?? []) {
+          const name = nullable(g.name);
+          if (!name || !Array.isArray(g.member_workspace_refs)) continue;
+          for (const ref of g.member_workspace_refs) {
+            const id = typeof ref === "string" ? w.idOfRef.get(ref) : undefined;
+            if (id) resolved.set(id, name);
           }
-          owners.add(name);
         }
+        return { win: w, resolved };
+      } catch {
+        return { win: w, resolved: null };
+      }
+    }),
+  );
+
+  // S2. 닫힌 창의 캐시는 버린다.
+  const currentKeys = new Set(wins.map((w) => w.key).filter((k): k is string => k !== null));
+  for (const k of [...windowGroupCache.keys()]) {
+    if (!currentKeys.has(k)) windowGroupCache.delete(k);
+  }
+
+  const wsGroup = new Map<string, string>();
+  let keyedCount = 0;
+  let successCount = 0;
+  for (const r of groupResults) {
+    if (r.win.key) keyedCount++;
+    let src: Map<string, string> | null = null;
+    if (r.resolved) {
+      successCount++;
+      if (r.win.key) windowGroupCache.set(r.win.key, r.resolved);
+      src = r.resolved;
+    } else if (r.win.key) {
+      // S2. 한 창만 실패하면 그 창은 직전 결과를 쓴다.
+      src = windowGroupCache.get(r.win.key) ?? null;
+    }
+    if (src) {
+      for (const [wsId, name] of src) {
+        if (r.win.wsIds.has(wsId)) wsGroup.set(wsId, name);
       }
     }
-    for (const [sid, owners] of surfaceGroups) {
-      if (owners.size === 1) {
-        for (const name of owners) out.set(sid, name);
-      } else {
-        out.delete(sid);
+  }
+  // S1. tree 는 성공했어도 모든 창 그룹 조회가 실패하면 연속 실패로 센다(일부 성공이면 리셋).
+  if (keyedCount > 0 && successCount === 0) cmuxFailStreak++;
+  else cmuxFailStreak = 0;
+  for (const [wsId, name] of wsGroup) out.set(wsId, name);
+  const surfaceGroups = new Map<string, Set<string>>();
+  for (const [wsId, name] of wsGroup) {
+    const ws = wsById.get(wsId);
+    if (!ws || !Array.isArray(ws.panes)) continue;
+    for (const pane of ws.panes as Array<Record<string, unknown>>) {
+      if (!pane || !Array.isArray(pane.surfaces)) continue;
+      for (const s of pane.surfaces as Array<Record<string, unknown>>) {
+        const sid = nullable(s.id);
+        if (!sid) continue;
+        let owners = surfaceGroups.get(sid);
+        if (!owners) {
+          owners = new Set<string>();
+          surfaceGroups.set(sid, owners);
+        }
+        owners.add(name);
       }
     }
-  } catch {}
-  return snap();
+  }
+  for (const [sid, owners] of surfaceGroups) {
+    if (owners.size === 1) {
+      for (const name of owners) out.set(sid, name);
+    } else {
+      out.delete(sid);
+    }
+  }
+
+  const snap: CmuxSnap = { groups: out, surfaces, workspaces };
+  cmuxLastGood = snap;
+  // S1. 연속 5회 실패면 focusable 만 끄고 그룹은 유지한다.
+  if (cmuxFailStreak >= CMUX_FAIL_LIMIT) {
+    return { groups: out, surfaces: new Set<string>(), workspaces: new Set<string>() };
+  }
+  return snap;
 }
 
 const HOME = homedir();
@@ -588,18 +871,21 @@ function agentsFromCli(raw: unknown[], cmux: CmuxSnap): Agent[] {
     const name = (nullable(a.base_name) ?? nullable(a.name) ?? "").trim();
     const pid = launchPaneId(a.launch_context);
     if (name.length > 0) paneIds.set(name, pid);
+    const status = normStatus(a.status);
+    const le = deriveLastEventAt(name);
     return {
       name,
       tag: nullable(a.tag),
       tool: nullable(a.tool),
-      status: normStatus(a.status),
+      status,
       statusContext: nullable(a.status_context),
       statusDetail: nullable(a.status_detail),
       description: nullable(a.description),
       directory: nullable(a.directory),
       ...resolveWorkspace(pid, nullable(a.directory), cmux.groups),
       unreadCount: typeof a.unread_count === "number" ? a.unread_count : 0,
-      lastEventAt: deriveLastEventAt(name),
+      lastEventAt: le,
+      statusSince: statusSinceFor(name, status, le),
       focusable: isFocusable(pid, cmux),
     };
   }).filter((a) => a.name.length > 0);
@@ -625,18 +911,21 @@ function agentsFromDb(cmux: CmuxSnap): Agent[] {
     const name = String(r.name ?? "");
     const pid = launchPaneId(r.launch_context);
     if (name.length > 0) paneIds.set(name, pid);
+    const status = normStatus(r.status);
+    const le = deriveLastEventAt(name);
     return {
       name,
       tag: nullable(r.tag),
       tool: nullable(r.tool),
-      status: normStatus(r.status),
+      status,
       statusContext: nullable(r.status_context),
       statusDetail: nullable(r.status_detail),
       description: null, // instances 에는 없다. 모르면 null 이고 지어내지 않는다.
       directory: nullable(r.directory),
       ...resolveWorkspace(pid, nullable(r.directory), cmux.groups),
       unreadCount: 0,
-      lastEventAt: deriveLastEventAt(name),
+      lastEventAt: le,
+      statusSince: statusSinceFor(name, status, le),
       focusable: isFocusable(pid, cmux),
     };
   }).filter((a) => a.name.length > 0);
@@ -644,7 +933,7 @@ function agentsFromDb(cmux: CmuxSnap): Agent[] {
   return list;
 }
 
-async function pollAgents() {
+async function pollAgentsOnce() {
   let next: Agent[] | null = null;
   const cmux = await cmuxSnapshot();
   try {
@@ -654,11 +943,15 @@ async function pollAgents() {
     if (!Array.isArray(parsed)) throw new Error("hcom list --json 이 배열이 아니다");
     next = agentsFromCli(parsed, cmux);
     cliError = null;
+    cliFailStreak = 0;
   } catch (e) {
     cliError = e instanceof Error ? e.message : String(e);
-    // CLI 가 죽어도 화면을 비우지 않는다. 다만 health.ok 는 false 로 남아 배너가 뜬다.
-    // DB 폴백도 실패하면 예외를 밖으로 내지 않고 기존 agents 를 유지한다.
-    if (db) {
+    cliFailStreak++;
+    // S6. 연속 3회 전까지는 직전 agents 를 유지한다(health 표시는 위에서 즉시 갱신한다).
+    // 직전 목록이 없으면 바로 DB 폴백으로 간다.
+    if (agents.length > 0 && cliFailStreak < CLI_FAIL_KEEP_UNTIL) {
+      next = agents;
+    } else if (db) {
       try {
         next = agentsFromDb(cmux);
       } catch (fallbackError) {
@@ -671,6 +964,12 @@ async function pollAgents() {
     }
   }
 
+  // S8. 목록에서 사라진 이름은 잊는다 — 돌아오면 처음 본 것으로 다룬다.
+  const present = new Set((next ?? []).map((a) => a.name));
+  for (const tracked of [...statusSinceMap.keys()]) {
+    if (!present.has(tracked)) statusSinceMap.delete(tracked);
+  }
+
   const key = JSON.stringify(next);
   if (key !== agentsKey) {
     agentsKey = key;
@@ -678,6 +977,60 @@ async function pollAgents() {
     broadcast("snapshot", snapshotPayload());
   }
   recomputeHealth();
+}
+
+/**
+ * S3. pollAgents 는 동시에 1개만 돈다. 실행 중 요청은 끝나고 1회 재실행으로 합친다.
+ * 실행 중 도착한 호출은 그 재실행이 끝난 뒤 해소되는 약속을 받으므로,
+ * /focus 의 `await pollAgents()` 는 요청 시점 이후에 시작한 조회가 끝난 뒤 돌아온다.
+ */
+let pollInFlight: Promise<void> | null = null;
+let pollPendingPromise: Promise<void> | null = null;
+let pollPendingResolve: (() => void) | null = null;
+
+function pollAgents(): Promise<void> {
+  if (pollInFlight) {
+    if (!pollPendingPromise) {
+      pollPendingPromise = new Promise<void>((res) => {
+        pollPendingResolve = res;
+      });
+    }
+    return pollPendingPromise;
+  }
+  pollInFlight = (async () => {
+    try {
+      await pollAgentsOnce();
+    } catch (e) {
+      console.error(`[mushline] pollAgents 오류: ${e instanceof Error ? e.message : String(e)}`);
+    } finally {
+      pollInFlight = null;
+      const resolve = pollPendingResolve;
+      pollPendingPromise = null;
+      pollPendingResolve = null;
+      if (resolve) void pollAgents().then(resolve, resolve);
+    }
+  })();
+  return pollInFlight;
+}
+
+/** S4. DB status/life 이벤트용 쓰로틀. 최소 간격 500ms, 간격 안의 요청은 뒤따르는 1회로 합친다. */
+let lastAgentScheduleAt = 0;
+let agentScheduleTimer: ReturnType<typeof setTimeout> | null = null;
+
+function schedulePollAgents() {
+  const now = Date.now();
+  if (agentScheduleTimer) return; // 뒤따르는 1회가 이미 예약돼 있다.
+  if (now - lastAgentScheduleAt >= AGENT_SCHEDULE_MIN_MS) {
+    lastAgentScheduleAt = now;
+    void pollAgents();
+    return;
+  }
+  const wait = AGENT_SCHEDULE_MIN_MS - (now - lastAgentScheduleAt);
+  agentScheduleTimer = setTimeout(() => {
+    agentScheduleTimer = null;
+    lastAgentScheduleAt = Date.now();
+    void pollAgents();
+  }, wait);
 }
 
 // ── POST /focus (M4: 카드 이름 클릭 → cmux 터미널 포커스) ───────────────────
@@ -1144,13 +1497,8 @@ openDb();
 // seed 전에 에이전트를 먼저 받아 "살아 있는" 집합을 만든다. instances 이름을 합치는 것은
 // --db-path 로 사본·픽스처를 볼 때 CLI 목록(실제 hcom)과 DB 가 다르기 때문이다.
 await pollAgents();
-const alive = new Set(agents.map((a) => a.name));
-try {
-  for (const r of (db?.query("SELECT name FROM instances").all() ?? []) as Array<{ name: unknown }>) {
-    if (typeof r.name === "string" && r.name) alive.add(r.name);
-  }
-} catch {}
-seedBuffers(alive);
+// S7·S9. seed까지 성공했을 때만 완료로 친다. 못 열었거나 seed가 실패했으면 pollDb가 맡는다.
+if (db && seedBuffers(aliveNames())) dbSeeded = true;
 recomputeHealth();
 
 try {

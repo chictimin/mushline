@@ -724,6 +724,11 @@
   /* M4: 이름 클릭 포커스. Abort 상한 15초, 실패 표시 2.5초. */
   var FOCUS_TIMEOUT_MS = 15000;
   var FOCUS_ERR_MS = 2500;
+  /* M6 U2: hold(같은 섹션 안 활동순 재정렬 보류)는 리스트 안 마지막
+     pointermove·키보드 입력 후 이 시간만 유지하고 스스로 푼다. */
+  var HOLD_MS = 1500;
+  /* M6 U3: 핀 저장은 최근 이 개수까지만 남긴다. */
+  var PINS_MAX = 200;
 
   var $ = function (id) { return document.getElementById(id); };
   var msgList = $("msgList"), agentList = $("agentList"), timeList = $("timeList");
@@ -766,48 +771,88 @@
     pins: Object.create(null),
     /* M5 rev2: 접힌 섹션 키 집합(저장용 문자열 → true. 미분류는 ""). */
     collapsed: Object.create(null),
-    /* M3: pointer/focus 독립 추적. holdOrder = pointerInside || focusInside. */
-    pointerInside: false,
-    focusInside: false,
+    /* M6 U2: hold 타이머. pointerInside/focusInside 독립 추적은 폐기 —
+       포커스 자체는 hold 사유가 아니고, 마지막 조작 후 HOLD_MS가 지나면 푼다. */
     holdOrder: false,
+    holdTimer: 0,
     /* M3: 보류 중에 건너뛴 재정렬이 있으면 해제 시 1회 한다. */
     orderPending: false,
     /* M5 rev2: renderAgents 재진입 가드. 아래 R20 주석 참조. */
     rendering: false
   };
 
-  /* M3: storage 읽기는 전부 삼킨다. 파싱 실패·비배열·비문자열 원소는 무시. */
+  /* M6 U4: storage 접근을 한곳으로. 저장 불가 환경에서는 ok=false로 돌려
+     호출자가 메모리 값을 그대로 쓰게 한다(빈 값으로 덮어쓰지 않는다). */
+  function storageGet(key) {
+    try { return { ok: true, v: window.localStorage.getItem(key) }; }
+    catch (e) { return { ok: false, v: null }; }
+  }
+  function storageSet(key, val) {
+    try { window.localStorage.setItem(key, val); return true; }
+    catch (e) { return false; }
+  }
+  /* 이름·키 문자열 JSON 배열 파싱. 파싱 실패·비배열·비문자열 원소는 무시.
+     keepLast가 있으면 최근 항목만 남긴다(U3 핀 상한). */
+  function parseKeySet(raw, keepLast) {
+    var o = Object.create(null);
+    if (!raw) return o;
+    var v;
+    try { v = JSON.parse(raw); } catch (e) { return o; }
+    if (!Array.isArray(v)) return o;
+    var names = [];
+    for (var i = 0; i < v.length; i++) if (typeof v[i] === "string") names.push(v[i]);
+    if (keepLast && names.length > keepLast) names = names.slice(names.length - keepLast);
+    for (var j = 0; j < names.length; j++) o[names[j]] = true;
+    return o;
+  }
+  /* M3: storage 읽기는 전부 삼킨다. */
   function loadPins() {
-    try {
-      var raw = window.localStorage.getItem(PINS_KEY);
-      if (!raw) return Object.create(null);
-      var v = JSON.parse(raw);
-      if (!Array.isArray(v)) return Object.create(null);
-      var o = Object.create(null);
-      for (var i = 0; i < v.length; i++) if (typeof v[i] === "string") o[v[i]] = true;
-      return o;
-    } catch (e) { return Object.create(null); }
+    var r = storageGet(PINS_KEY);
+    return r.ok ? parseKeySet(r.v, PINS_MAX) : Object.create(null);
+  }
+  /* U3: 저장은 최근 PINS_MAX개까지. 오래된 것부터 버리고 메모리도 맞춘다. */
+  function trimPins() {
+    var keys = Object.keys(state.pins);
+    if (keys.length <= PINS_MAX) return;
+    for (var i = 0; i < keys.length - PINS_MAX; i++) delete state.pins[keys[i]];
   }
   function savePins() {
-    try { window.localStorage.setItem(PINS_KEY, JSON.stringify(Object.keys(state.pins))); }
-    catch (e) { /* 무시 */ }
+    trimPins();
+    storageSet(PINS_KEY, JSON.stringify(Object.keys(state.pins)));
   }
-  /* M5 rev2: 접기 상태 읽기·쓰기. M3 pins와 같은 방어(파싱 실패·비배열 무시,
-     비문자열 원소 무시, storage 예외 삼킴, null-prototype). */
+  /* M5 rev2: 접기 상태 읽기·쓰기. M3 pins와 같은 방어. */
   function loadCollapsed() {
-    try {
-      var raw = window.localStorage.getItem(COLLAPSED_KEY);
-      if (!raw) return Object.create(null);
-      var v = JSON.parse(raw);
-      if (!Array.isArray(v)) return Object.create(null);
-      var o = Object.create(null);
-      for (var i = 0; i < v.length; i++) if (typeof v[i] === "string") o[v[i]] = true;
-      return o;
-    } catch (e) { return Object.create(null); }
+    var r = storageGet(COLLAPSED_KEY);
+    return r.ok ? parseKeySet(r.v, 0) : Object.create(null);
   }
   function saveCollapsed() {
-    try { window.localStorage.setItem(COLLAPSED_KEY, JSON.stringify(Object.keys(state.collapsed))); }
-    catch (e) { /* 무시 */ }
+    storageSet(COLLAPSED_KEY, JSON.stringify(Object.keys(state.collapsed)));
+  }
+  /* M6 U4: 토글 직전에 저장값을 다시 읽어 그 위에 변경한다. 다른 탭이
+     먼저 저장한 값을 덮어쓰지 않기 위해서다. 저장 불가면 메모리 유지. */
+  function refreshPinsFromStorage() {
+    var r = storageGet(PINS_KEY);
+    if (!r.ok) return false;
+    state.pins = parseKeySet(r.v, PINS_MAX);
+    return true;
+  }
+  function refreshCollapsedFromStorage() {
+    var r = storageGet(COLLAPSED_KEY);
+    if (!r.ok) return false;
+    state.collapsed = parseKeySet(r.v, 0);
+    return true;
+  }
+  function refreshSortFromStorage() {
+    var r = storageGet(SORT_KEY);
+    if (!r.ok) return false;
+    state.sortOn = r.v !== "0";
+    return true;
+  }
+  function refreshCompactFromStorage() {
+    var r = storageGet(COMPACT_KEY);
+    if (!r.ok) return false;
+    state.compact = r.v === "1";
+    return true;
   }
 
   try {
@@ -983,7 +1028,7 @@
     members.sort(function (a, b) {
       var r = agentRank(a) - agentRank(b);
       if (r !== 0) return r;
-      var t = cmpLastEventDesc(a.lastEventAt, b.lastEventAt);
+      var t = cmpSinceDesc(a, b);
       if (t !== 0) return t;
       return a.name < b.name ? -1 : (a.name > b.name ? 1 : 0);
     });
@@ -1062,6 +1107,8 @@
   function toggleCollapse(storeKey, restore) {
     /* R15': Attention 헤더가 없어 도달하지 않는 가드. */
     if (storeKey === "@attention") return;
+    /* U4: 토글 직전 저장값을 다시 읽어 그 위에 변경한다. */
+    refreshCollapsedFromStorage();
     if (state.collapsed[storeKey]) delete state.collapsed[storeKey];
     else state.collapsed[storeKey] = true;
     saveCollapsed();
@@ -1111,7 +1158,13 @@
       sg.textContent = sum.glyph;
       sg.title = sum.status;
       h.appendChild(sg);
+      h._sum = sg;
+    } else {
+      h._sum = null;
     }
+    /* M6 U7: 헤더 노드 재사용 시 내용만 갱신할 수 있게 자식 참조를 남긴다. */
+    h._chev = chev;
+    h._lab = lab;
     (function (key) {
       h.addEventListener("click", function () { toggleCollapse(key, false); });
       h.addEventListener("keydown", function (ev) {
@@ -1119,6 +1172,38 @@
       });
     })(sk);
     return h;
+  }
+
+  /* M6 U7: 기존 헤더 노드를 재사용하며 인원·요약·접힘만 갱신한다.
+     노드를 새로 만들지 않으므로 포커스가 살아 있고 자리가 맞는 노드는
+     다시 붙이지 않는다(U1: 헤더 인원·요약은 hold 중에도 즉시 반영). */
+  function syncSectionHeader(h, s) {
+    var labelText = s.label + " · " + s.members.length;
+    h.setAttribute("data-skey", collapseStoreKey(s.key));
+    h.style.backgroundColor = groupBgFor(s.key);
+    h.style.borderLeftColor = groupBarFor(s.key);
+    h.setAttribute("role", "button");
+    h.setAttribute("tabindex", "0");
+    var collapsed = isCollapsed(s.key);
+    h.setAttribute("aria-expanded", collapsed ? "false" : "true");
+    if (!h._chev) h._chev = h.querySelector(".agchev");
+    if (!h._lab) h._lab = h.querySelector(".aglabel");
+    if (h._chev) h._chev.textContent = collapsed ? "▸" : "▾";
+    if (h._lab) h._lab.textContent = labelText;
+    h.title = labelText;
+    if (collapsed) {
+      var sum = groupSummaryOf(s.members);
+      if (!h._sum) {
+        h._sum = document.createElement("span");
+        h.appendChild(h._sum);
+      }
+      h._sum.className = "agsum sg-" + sum.status;
+      h._sum.textContent = sum.glyph;
+      h._sum.title = sum.status;
+    } else if (h._sum && h._sum.parentNode === h) {
+      h.removeChild(h._sum);
+      h._sum = null;
+    }
   }
 
   function renderWsOptions() {
@@ -1174,7 +1259,7 @@
 
   function setWs(k) {
     state.ws = (typeof k === "string" && k !== "") ? k : WS_ALL;
-    try { window.localStorage.setItem(WS_KEY, state.ws); } catch (e) { /* 무시 */ }
+    storageSet(WS_KEY, state.ws);
     renderWsOptions();
     applyMsgFilter();
     applyView();
@@ -1186,7 +1271,7 @@
   wsFilter.addEventListener("change", function () { setWs(wsFilter.value); });
 
   /* M3 활동순: blocked → pinned → active → listening → unknown → inactive,
-     동률은 lastEventAt 내림차순(null은 뒤), 다음 name 오름차순. */
+     동률은 statusSince 내림차순(null은 뒤), 다음 name 오름차순(U8). */
   function agentRank(a) {
     if (a.status === "blocked") return 0;
     if (state.pins[a.name]) return 1;
@@ -1195,8 +1280,12 @@
     if (a.status === "unknown") return 4;
     return 5;
   }
-  /* 내림차순 비교. null·undefined·""은 뒤. 같으면 0. */
-  function cmpLastEventDesc(x, y) {
+  /* M6 U8: 같은 순위 안 정렬 키는 statusSince 내림차순(null은 뒤).
+     필드가 없는 구버전 서버에서만 lastEventAt으로 대신한다.
+     lastEventAt 자체는 정렬에 쓰지 않는다(상태가 바뀔 때만 이동). */
+  function cmpSinceDesc(a, b) {
+    var x = (a.statusSince !== undefined) ? a.statusSince : a.lastEventAt;
+    var y = (b.statusSince !== undefined) ? b.statusSince : b.lastEventAt;
     var nx = (x === null || x === undefined || x === "");
     var ny = (y === null || y === undefined || y === "");
     if (nx && ny) return 0;
@@ -1224,7 +1313,7 @@
     vis.sort(function (a, b) {
       var r = agentRank(a) - agentRank(b);
       if (r !== 0) return r;
-      var t = cmpLastEventDesc(a.lastEventAt, b.lastEventAt);
+      var t = cmpSinceDesc(a, b);
       if (t !== 0) return t;
       return a.name < b.name ? -1 : (a.name > b.name ? 1 : 0);
     });
@@ -1260,8 +1349,8 @@
   /* M5 rev3 + R15': 섹션 구성. blocked 카드(0명이면 없음)는 헤더 없이
      리스트 맨 앞. 그다음 그룹 섹션(미분류 포함, 표시 라벨 대소문자 무시
      정렬, 미분류 맨 끝). pinned는 자기 그룹 섹션 안 맨 위(ON: agentRank
-     선두 / OFF: pinned-first). 필터=All이고 그룹 섹션이 2개 이상일 때만
-     섹션 모드, 아니면 단일 리스트.
+     선두 / OFF: pinned-first). 필터=All이고 blocked 포함 전체 그룹이
+     2개 이상일 때만 섹션 모드(U6), 아니면 단일 리스트.
      단일 모드는 기존 sortedAgents 규칙(blocked → pinned → ...) 그대로. */
   function computeSections() {
     var vis = [];
@@ -1279,7 +1368,11 @@
       if (!byKey.has(k)) { byKey.set(k, []); order.push(k); }
       byKey.get(k).push(a);
     });
-    var sectionsMode = (state.ws === WS_ALL) && (order.length >= 2);
+    /* M6 U6: 섹션 모드 판정은 blocked를 포함한 전체 표시 대상의 그룹 수로.
+       blocked만 남은 그룹은 섹션(byKey)에 없고 헤더도 그리지 않는다. */
+    var allKeys = new Map();
+    vis.forEach(function (a) { allKeys.set(groupKeyOf(a), true); });
+    var sectionsMode = (state.ws === WS_ALL) && (allKeys.size >= 2);
     var sections = [], attention = [];
     if (sectionsMode) {
       /* R15': blocked 카드는 헤더 없는 선두 행. Sort ON이면 정렬, OFF면 서버 순서. */
@@ -1322,21 +1415,73 @@
     wrap._wslabel.title = label;
   }
 
+  /* M6 U7: 재배치 때문에 포커스가 사라지면 되살린다. 카드 노드는 재사용하고
+     헤더도 같은 키면 재사용하므로, 되살릴 대상은 이름·핀 버튼·헤더뿐이다. */
+  function agentNameOfNode(node) {
+    var n = node;
+    while (n && n !== agentList) {
+      if (n.getAttribute && n.getAttribute("data-agent")) return n.getAttribute("data-agent");
+      n = n.parentNode;
+    }
+    return null;
+  }
+  function captureFocusDesc() {
+    var ae = document.activeElement;
+    if (!ae || ae === document.body || !agentList.contains(ae)) return null;
+    if (ae.classList && ae.classList.contains("agroup")) {
+      return { type: "header", skey: ae.getAttribute("data-skey"), el: ae };
+    }
+    if (ae.classList && ae.classList.contains("pinbtn")) {
+      return { type: "pin", name: agentNameOfNode(ae), el: ae };
+    }
+    if (ae.classList && ae.classList.contains("aname")) {
+      return { type: "aname", name: agentNameOfNode(ae), el: ae };
+    }
+    return { type: "el", el: ae };
+  }
+  function restoreFocusDesc(d) {
+    if (!d) return;
+    try {
+      var ae = document.activeElement;
+      if (ae === d.el && document.contains(ae)) return;
+      var target = null;
+      if (d.type === "pin" && d.name) {
+        var card = state.cardOf.get(d.name);
+        if (card && card._pin) target = card._pin;
+      } else if (d.type === "aname" && d.name) {
+        var card2 = state.cardOf.get(d.name);
+        if (card2 && card2._aname && card2._focusable !== false) target = card2._aname;
+      } else if (d.type === "header") {
+        var heads = agentList.querySelectorAll(".agroup");
+        for (var i = 0; i < heads.length; i++) {
+          if (heads[i].getAttribute("data-skey") === d.skey) { target = heads[i]; break; }
+        }
+      } else if (document.contains(d.el)) {
+        target = d.el;
+      }
+      /* preventScroll: 복원이 리스트 스크롤 위치를 끌어당기지 않게 한다.
+         재배치로 카드가 멀리 이동해도 사용자가 보던 위치를 유지한다(U7 복원은 그대로). */
+      if (target) target.focus({ preventScroll: true });
+    } catch (e) { /* 무시 */ }
+  }
+
   /* M3: 이름별 노드 재사용. 새 이름만 만들고, 있는 건 내용만 갱신한다.
-     explicit=true(핀·필터·정렬 토글 같은 명시 조작)는 보류 중에도 즉시 재정렬.
-     자동 렌더는 보류 중이면 내용 갱신·신규/삭제만 하고 순서는 둔다.
-     M5: 섹션 모드에서는 헤더(매 렌더 재생성) + 섹션별 카드 배치.
-     보류 중에는 헤더·순서를 손대지 않고 신규 카드만 끝에 붙인다. */
+     explicit=true(핀·필터·정렬·접기 토글 같은 명시 조작)는 보류 중에도 즉시 재정렬.
+     M6 U1: hold가 미루는 것은 «같은 섹션 안 활동순 재정렬»뿐이다. 신규·삭제 카드,
+     그룹 이동, blocked 진입·해제, 헤더 인원·요약은 hold 중에도 즉시 맞는 자리에
+     반영하고, 이때 같은 섹션에 남아 있던 카드끼리의 순서는 유지한다.
+     M6 U5: blocked 선두 행도 매번 effective 순서대로 배치한다. */
   function renderAgents(explicit) {
-  /* M5 rev2 R20: 헤더 제거 중 focused 헤더가 떨어지면 blur가 동기 실행돼
-     focusout→syncHold→releaseHold→renderAgents로 재진입한다.
-     재진입이 바깥 제거 루프와 같은 노드를 또 떼면 throw + 헤더 중복이다.
-     재진입은 바깥 렌더가 같은 state로 끝내므로 orderPending만 남기고 돌아간다. */
+  /* M5 rev2 R20: 렌더 중 재진입하면 바깥 렌더가 같은 state로 끝내므로
+     orderPending만 남기고 돌아간다(같은 노드를 두 번 떼는 사고 방지). */
   if (state.rendering) {
     if (!explicit) state.orderPending = true;
     return;
   }
   state.rendering = true;
+  var focusDesc = captureFocusDesc();
+  /* F2 수정: 재배치·앵커링이 리스트 스크롤을 끌지 않게 렌더 전 위치를 기억한다. */
+  var scrollTopBefore = agentList.scrollTop;
   try {
     var plan = computeSections();
     var list;
@@ -1355,11 +1500,85 @@
       state.agents.length + ")";
     updateClearPins();
     if (!explicit && !state.agentsDirty && !state.orderPending) return;
-    /* M3 rework B: hold 중 메시지 전용 렌더는 카드 렌더를 건너뛰고 orderPending만 유지. */
+    /* M6: hold 중 메시지 전용 렌더(카드 상태 변화 없음)는 건너뛰고 보류를 유지. */
     if (!explicit && !state.agentsDirty && state.holdOrder) return;
-    var reorder = explicit || !state.holdOrder;
+    var holdMerge = !explicit && state.holdOrder;
+    /* U1: 섹션(영역)별 계획 순서와 표시 순서를 계산한다. 영역은 섹션 모드에서
+       @attention·섹션 키, 단일 모드에서 @blocked·__single__.
+       holdMerge 중에는 같은 영역에 남아 있던 카드의 기존 상대 순서를 지키고,
+       새로 들어온 카드(신규·그룹 이동·blocked 진입)만 계획상의 자리에 넣는다. */
+    var regionOf = new Map();
+    var plannedByRegion = new Map();
+    function addPlanned(rid, members) {
+      plannedByRegion.set(rid, members);
+      members.forEach(function (a) { regionOf.set(a.name, rid); });
+    }
+    if (plan.mode === "sections") {
+      addPlanned("@attention", plan.attention);
+      plan.sections.forEach(function (s) {
+        addPlanned("sec:" + collapseStoreKey(s.key), s.members);
+      });
+    } else {
+      var blockedList = [], restList = [];
+      plan.single.forEach(function (a) {
+        if (isAttention(a)) blockedList.push(a); else restList.push(a);
+      });
+      addPlanned("@blocked", blockedList);
+      addPlanned("__single__", restList);
+    }
+    var byName = new Map();
+    list.forEach(function (a) { byName.set(a.name, a); });
+    var effectiveByRegion = new Map();
+    var deferred = false;
+    if (!holdMerge) {
+      plannedByRegion.forEach(function (members, rid) {
+        effectiveByRegion.set(rid, members);
+      });
+    } else {
+      var existingByRegion = new Map();
+      (function () {
+        var cur = (plan.mode === "sections") ? "@attention" : "__single__";
+        var kids = agentList.children;
+        for (var ci = 0; ci < kids.length; ci++) {
+          var kid = kids[ci];
+          if (kid.classList.contains("agroup")) {
+            cur = "sec:" + (kid.getAttribute("data-skey") || "");
+            continue;
+          }
+          var nm = kid.getAttribute("data-agent");
+          if (!nm) continue;
+          var rid2 = (plan.mode === "sections") ? cur
+            : (kid.classList.contains("blocked") ? "@blocked" : "__single__");
+          if (!existingByRegion.has(rid2)) existingByRegion.set(rid2, []);
+          existingByRegion.get(rid2).push(nm);
+        }
+      })();
+      plannedByRegion.forEach(function (members, rid) {
+        var result = [];
+        (existingByRegion.get(rid) || []).forEach(function (nm) {
+          if (regionOf.get(nm) === rid && byName.has(nm)) result.push(byName.get(nm));
+        });
+        members.forEach(function (a, idx) {
+          if (result.indexOf(a) >= 0) return;
+          var succ = null;
+          for (var j = idx + 1; j < members.length; j++) {
+            if (result.indexOf(members[j]) >= 0) { succ = members[j]; break; }
+          }
+          if (succ) result.splice(result.indexOf(succ), 0, a);
+          else result.push(a);
+        });
+        effectiveByRegion.set(rid, result);
+        if (result.length !== members.length) deferred = true;
+        else {
+          for (var k2 = 0; k2 < members.length; k2++) {
+            if (result[k2] !== members[k2]) { deferred = true; break; }
+          }
+        }
+      });
+    }
+    state.orderPending = deferred;
     /* M5 rev3 R6' + R15': 이름 → blocked 선두 카드 표시 라벨. 아니면 null.
-       보류 중에도 내용 갱신은 즉시(섹션 이동·헤더만 보류)라 새 소속 기준으로 둔다. */
+       내용 갱신은 즉시라 새 소속 기준으로 둔다(U1). */
     var attLabelOf = Object.create(null);
     if (plan.mode === "sections") {
       plan.attention.forEach(function (a) {
@@ -1368,16 +1587,6 @@
       });
     }
     var seen = Object.create(null);
-    /* M5 rev2: 이름 → 소속 섹션 키. 접힌 섹션 카드는 hidden(DOM 유지,
-       카드 노드 재사용·M4 리스너 보존). blocked 선두는 "@attention" 취급 —
-       접히지 않아 항상 표시. */
-    var secOf = Object.create(null);
-    if (plan.mode === "sections") {
-      plan.attention.forEach(function (a) { secOf[a.name] = "@attention"; });
-      plan.sections.forEach(function (s) {
-        s.members.forEach(function (a) { secOf[a.name] = s.key; });
-      });
-    }
     var i, a, el;
     for (i = 0; i < list.length; i++) {
       a = list[i];
@@ -1390,16 +1599,8 @@
         updateAgentCard(el, a);
       }
       syncWsLabel(el, attLabelOf[a.name] || null);
-      /* M5 rev2 R19 / rev3 R19': 소속은 새 state 기준(내용 갱신은 즉시)이나,
-         보류 중에는 기존 카드의 숨김을 손대지 않고 이동만 보류(R9).
-         신규 카드는 소속대로 둔다. rev3에서 pinned는 그룹에 남아 접히면 숨겨진다. */
-      var wantHidden = (plan.mode === "sections") ? isCollapsed(secOf[a.name]) : false;
-      if (!el.parentNode) {
-        el.hidden = wantHidden;
-        agentList.appendChild(el);
-      } else if (reorder) {
-        el.hidden = wantHidden;
-      }
+      /* hidden(접힌 섹션 소속)은 아래 desired 배치에서 새 소속 기준으로
+         즉시 맞춘다(U1). 접힌 섹션 카드도 DOM·노드는 유지한다(M4 리스너 보존). */
     }
     state.cardOf.forEach(function (node, nm) {
       if (!seen[nm]) {
@@ -1407,35 +1608,61 @@
         state.cardOf.delete(nm);
       }
     });
-    if (reorder) {
-      /* M5: 헤더 노드는 매 렌더 재생성(비인터랙티브, 상태 없음).
-         카드 Element 참조는 유지(이동만, 재생성 없음). */
-      var oldHeads = agentList.querySelectorAll(".agroup");
-      for (i = 0; i < oldHeads.length; i++) {
-        if (oldHeads[i].parentNode === agentList) agentList.removeChild(oldHeads[i]);
-      }
-      if (plan.mode === "sections") {
-        agentList.classList.add("sections");
-        for (i = 0; i < plan.sections.length; i++) {
-          (function (s) {
-            /* M5 rev2: 띠·색·접기·요약 헤더. 재생성하되 카드 참조는 유지. */
-            agentList.appendChild(buildSectionHeader(s));
-            s.members.forEach(function (m) {
-              var node = state.cardOf.get(m.name);
-              if (node) agentList.appendChild(node);
-            });
-          })(plan.sections[i]);
-        }
-      } else {
-        agentList.classList.remove("sections");
-        for (i = 0; i < list.length; i++) {
-          el = state.cardOf.get(list[i].name);
-          if (el) agentList.appendChild(el);
-        }
-      }
-      state.orderPending = false;
+    /* M6 U7: 원하는 순서의 노드만 최소 이동으로 배치한다. 자리가 맞는 노드는
+       다시 붙이지 않고(포커스·리스너 보존), 헤더는 같은 키면 재사용해
+       인원·요약만 갱신한다(U1). 카드 Element 참조는 유지(이동만, 재생성 없음). */
+    var desired = [];
+    var desiredSet = new Set();
+    function pushNode(node) { desired.push(node); desiredSet.add(node); }
+    function pushCard(ag, hid) {
+      var n = state.cardOf.get(ag.name);
+      if (!n) return;
+      n.hidden = hid;
+      pushNode(n);
+    }
+    var headerByKey = Object.create(null);
+    var oldHeadsAll = agentList.querySelectorAll(".agroup");
+    for (i = 0; i < oldHeadsAll.length; i++) {
+      headerByKey[oldHeadsAll[i].getAttribute("data-skey")] = oldHeadsAll[i];
+    }
+    if (plan.mode === "sections") {
+      agentList.classList.add("sections");
+      (effectiveByRegion.get("@attention") || []).forEach(function (ag) {
+        pushCard(ag, false);
+      });
+      plan.sections.forEach(function (s) {
+        var sk2 = collapseStoreKey(s.key);
+        var h = headerByKey[sk2];
+        if (h) syncSectionHeader(h, s);
+        else h = buildSectionHeader(s);
+        pushNode(h);
+        var hid2 = isCollapsed(s.key);
+        (effectiveByRegion.get("sec:" + sk2) || s.members).forEach(function (ag) {
+          pushCard(ag, hid2);
+        });
+      });
     } else {
-      state.orderPending = true;
+      agentList.classList.remove("sections");
+      ["@blocked", "__single__"].forEach(function (rid) {
+        (effectiveByRegion.get(rid) || []).forEach(function (ag) {
+          pushCard(ag, false);
+        });
+      });
+    }
+    var cursor = null;
+    for (i = 0; i < desired.length; i++) {
+      var dnode = desired[i];
+      var nextNode = cursor ? cursor.nextSibling : agentList.firstChild;
+      if (nextNode !== dnode) {
+        if (cursor) agentList.insertBefore(dnode, cursor.nextSibling);
+        else agentList.insertBefore(dnode, agentList.firstChild);
+      }
+      cursor = dnode;
+    }
+    /* desired에 없는 자식(낡은 헤더·사라진 카드)은 제거한다. */
+    var kidsNow = agentList.children;
+    for (i = kidsNow.length - 1; i >= 0; i--) {
+      if (!desiredSet.has(kidsNow[i])) agentList.removeChild(kidsNow[i]);
     }
     /* FR-15: 5명 이상일 때만 하단 스크롤. 4명 이하에서는 max-height를 두지 않아
        O-2①(무스크롤)을 구조적으로 보장한다. UI 배치 #3: 인라인 스타일 대신
@@ -1448,6 +1675,9 @@
     state.agentsDirty = false;
   } finally {
     state.rendering = false;
+    restoreFocusDesc(focusDesc);
+    /* F2 수정: 사용자가 보던 스크롤 위치를 렌더 후에도 그대로 둔다(콘텐츠가 줄면 브라우저가 클램프). */
+    if (agentList.scrollTop !== scrollTopBefore) agentList.scrollTop = scrollTopBefore;
   }
   }
 
@@ -1822,7 +2052,7 @@
   function setView(v) {
     if (v !== "log" && v !== "time") return;
     state.view = v;
-    try { window.localStorage.setItem(VIEW_KEY, v); } catch (e) { /* 무시 */ }
+    storageSet(VIEW_KEY, v);
     applyView();
     renderTimeOnce();
     /* M3: Timeline에 있는 동안 쌓인 측정 큐는 Log 복귀 시 처리한다. */
@@ -1859,6 +2089,8 @@
   }
 
   function togglePin(name) {
+    /* U4: 토글 직전 저장값을 다시 읽어 그 위에 변경한다(다른 탭의 핀 보존). */
+    refreshPinsFromStorage();
     if (state.pins[name]) delete state.pins[name];
     else state.pins[name] = true;
     savePins();
@@ -1880,20 +2112,27 @@
 
   function setSort(on) {
     state.sortOn = on;
-    try { window.localStorage.setItem(SORT_KEY, on ? "1" : "0"); } catch (e) { /* 무시 */ }
+    storageSet(SORT_KEY, on ? "1" : "0");
     sortToggle.setAttribute("aria-pressed", on ? "true" : "false");
     renderAgents(true);
   }
-  sortToggle.addEventListener("click", function () { setSort(!state.sortOn); });
+  /* U4: 토글 직전 저장값을 다시 읽어 그 위에 뒤집는다. */
+  sortToggle.addEventListener("click", function () {
+    refreshSortFromStorage();
+    setSort(!state.sortOn);
+  });
 
   function setCompact(on) {
     state.compact = on;
-    try { window.localStorage.setItem(COMPACT_KEY, on ? "1" : "0"); } catch (e) { /* 무시 */ }
+    storageSet(COMPACT_KEY, on ? "1" : "0");
     if (on) document.body.classList.add("compact");
     else document.body.classList.remove("compact");
     compactToggle.setAttribute("aria-pressed", on ? "true" : "false");
   }
-  compactToggle.addEventListener("click", function () { setCompact(!state.compact); });
+  compactToggle.addEventListener("click", function () {
+    refreshCompactFromStorage();
+    setCompact(!state.compact);
+  });
 
   /* M3-ui3: 헤더 설정 버블. 버블 안 토글을 눌러도 버블은 열린 채 유지한다.
      닫힘: 설정 버튼 재클릭·버블 밖 클릭·Esc. Esc로 닫으면 포커스를 되돌린다.
@@ -1911,37 +2150,66 @@
     setSettingsOpen(false);
   });
 
-  /* 자동 재정렬만 보류. 핀·필터·정렬 토글 같은 명시 조작은 renderAgents(true)로
-     즉시 간다. 보류 해제 시 최신 state로 1회 재정렬. */
+  /* M6 U1/U2: hold는 «같은 섹션 안 활동순 재정렬»만 미룬다. 핀·필터·정렬·접기
+     같은 명시 조작은 renderAgents(true)로 즉시 가고, 구조 변경도 즉시 반영한다.
+     U2: hold는 리스트 안에서의 마지막 pointermove·키보드 입력 후 HOLD_MS만
+     유지하고 스스로 푼다. 포인터가 나가면 즉시, 창 blur 때도 즉시 푼다.
+     마우스 클릭으로 남은 포커스는 hold 사유가 아니다(focusin은 잡지 않는다). */
   function releaseHold() {
+    if (state.holdTimer) {
+      try { clearTimeout(state.holdTimer); } catch (e) { /* 무시 */ }
+      state.holdTimer = 0;
+    }
+    state.holdOrder = false;
     if (state.orderPending) {
       state.orderPending = false;
       renderAgents(true);
     }
   }
-  /* M3 rework A: pointer/focus 독립 추적. holdOrder = pointerInside || focusInside.
-     둘 다 false일 때만 releaseHold. */
-  function syncHold() {
-    state.holdOrder = !!(state.pointerInside || state.focusInside);
-    if (!state.holdOrder) releaseHold();
+  function armHold() {
+    state.holdOrder = true;
+    if (state.holdTimer) { try { clearTimeout(state.holdTimer); } catch (e) { /* 무시 */ } }
+    state.holdTimer = setTimeout(function () {
+      state.holdTimer = 0;
+      releaseHold();
+    }, HOLD_MS);
   }
-  agentList.addEventListener("mouseenter", function () {
-    state.pointerInside = true;
-    state.holdOrder = true;
-  });
-  agentList.addEventListener("mouseleave", function () {
-    state.pointerInside = false;
-    syncHold();
-  });
-  agentList.addEventListener("focusin", function () {
-    state.focusInside = true;
-    state.holdOrder = true;
-  });
-  agentList.addEventListener("focusout", function (ev) {
-    var to = ev.relatedTarget;
-    if (to && agentList.contains(to)) return;
-    state.focusInside = false;
-    syncHold();
+  agentList.addEventListener("pointermove", armHold);
+  agentList.addEventListener("keydown", armHold);
+  agentList.addEventListener("pointerleave", releaseHold);
+  agentList.addEventListener("mouseleave", releaseHold);
+  window.addEventListener("blur", releaseHold);
+
+  /* M6 U4: 다른 탭의 저장 변경을 이 탭에 동기화한다. storage 이벤트는
+     변경한 탭에서는 발생하지 않으므로 되쓰기 루프가 생기지 않는다. */
+  window.addEventListener("storage", function (ev) {
+    var key = ev ? ev.key : null;
+    if (key === null || key === PINS_KEY) {
+      if (refreshPinsFromStorage()) {
+        refreshAllPinBtns();
+        retogglePinned();
+        renderAgents(true);
+      }
+      if (key !== null) return;
+    }
+    if (key === null || key === COLLAPSED_KEY) {
+      if (refreshCollapsedFromStorage()) renderAgents(true);
+      if (key !== null) return;
+    }
+    if (key === null || key === SORT_KEY) {
+      if (refreshSortFromStorage()) {
+        sortToggle.setAttribute("aria-pressed", state.sortOn ? "true" : "false");
+        renderAgents(true);
+      }
+      if (key !== null) return;
+    }
+    if (key === null || key === COMPACT_KEY) {
+      if (refreshCompactFromStorage()) {
+        if (state.compact) document.body.classList.add("compact");
+        else document.body.classList.remove("compact");
+        compactToggle.setAttribute("aria-pressed", state.compact ? "true" : "false");
+      }
+    }
   });
 
   /* 메시지: 최신이 아래, 자동 스크롤(맨 아래 근처일 때만 따라감). */
@@ -2086,22 +2354,8 @@
       state.wsOf.set(a.name, a.workspace);
       if (a.workspaceLabel) state.wsLabel.set(a.workspace, a.workspaceLabel);
     });
-    /* M3: snapshot에서 사라진 이름의 핀도 지운다. */
-    (function () {
-      var aliveNow = Object.create(null);
-      state.agents.forEach(function (a) { aliveNow[a.name] = true; });
-      var pruned = false, nm;
-      for (nm in state.pins) {
-        if (Object.prototype.hasOwnProperty.call(state.pins, nm) && !aliveNow[nm]) {
-          delete state.pins[nm];
-          pruned = true;
-        }
-      }
-      if (pruned) {
-        savePins();
-        retogglePinned();
-      }
-    })();
+    /* M6 U3: 핀은 snapshot에 없다는 이유로 지우지 않는다(hcom 이름은 재사용되지
+       않고 재개하면 같은 이름으로 돌아온다). 해제는 핀 버튼과 Clear pins로만. */
     state.agentsDirty = true;
     renderWsOptions();
     applyMsgFilter();
