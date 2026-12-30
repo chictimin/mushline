@@ -29,8 +29,10 @@ brew install aannoo/hcom/hcom
 git clone https://github.com/chictimin/mushline.git
 cd mushline
 bun run src/server.ts
-open http://127.0.0.1:7377
 ```
+
+Then open <http://127.0.0.1:7377> in a browser. Stop the server with `Ctrl+C`.
+To update, run `git pull`, restart the server and reload the page.
 
 The server polls the local hcom state (`~/.hcom/hcom.db`, read-only) and the `hcom` CLI.
 Without the `hcom` CLI the board still renders from DB instances (CLI failure falls back to the DB);
@@ -41,8 +43,11 @@ use the demo below for a screen-only check.
 ```bash
 rm -f /tmp/mushline-fixture.db
 sqlite3 /tmp/mushline-fixture.db < fixtures/hcom-min.sql
-bun run src/server.ts --db-path /tmp/mushline-fixture.db
+HCOM_BIN=/nonexistent bun run src/server.ts --db-path /tmp/mushline-fixture.db
 ```
+
+`HCOM_BIN=/nonexistent` keeps your real agents off the demo board when hcom is installed.
+Stop a board that is already running first: the port is fixed.
 
 Delete the temp DB before re-seeding: re-running the `sqlite3` import on the same file duplicates seed rows.
 
@@ -59,7 +64,7 @@ Delete the temp DB before re-seeding: re-running the `sqlite3` import on the sam
 | Message stream + agent status | Yes | Yes | Yes (DB rows only) |
 | Workspace group filter | cmux workspace group names | Directory fallback | Directory fallback |
 | Group sections · blocked lead · collapse | Yes (browser UI state) | Yes | Yes |
-| Name click → terminal focus | Yes — surface-UUID agents land on the exact tab; workspace-UUID (`cmux` preset) agents land on that workspace's focused pane only | No — names dimmed, `/focus` returns `no_cmux` | No |
+| Name click → terminal focus | Yes. `cmuxtab` agents land on their exact tab, `cmux` preset agents on their workspace's focused pane | No (names dimmed) | No |
 
 Terminal focus for other backends (WezTerm backend, Windows Terminal — no list API) is not supported yet.
 
@@ -71,8 +76,7 @@ On launch mushline seeds its buffers from the hcom DB instead of replaying every
 - **Messages** (Log tab): any message that involves a live agent (sender, `delivered_to` or mentions)
   **or** was sent within the last 24 hours, newest 200.
 
-Events that arrive after startup are streamed as usual. Rendering is batched to one pass per frame,
-so the initial backlog no longer triggers a full re-render per event.
+Events that arrive after startup are streamed as usual. Rendering is batched to one pass per frame.
 
 ## Workspace group filter
 
@@ -92,9 +96,6 @@ the agent list, the Log tab and the Timeline tab all follow it. The choice is re
   Broadcasts (no recipients) are shown in every group.
 - Agents whose group is unknown (e.g. history from before mushline started) appear only under **All**.
 
-cmux is optional. Without it, grouping falls back to directories.
-Name-click focus is unavailable without cmux (names dimmed, `/focus` returns `no_cmux`).
-
 ## Agent list
 
 The header reads **Agents (19)**, or **Agents (5/19)** while a group is selected.
@@ -109,7 +110,7 @@ The gear button at the right end of the header opens the list settings:
 - **Clear pins**: shown while any agent is pinned.
 
 Each card shows its tool as a single-color icon (hover for the name; unknown tools keep a two-letter code).
-Agents running without a terminal carry a `headless` badge, and clicking their name does nothing.
+Agents running without a terminal carry a `headless` badge.
 
 The pin button on each card keeps that agent near the top and highlights its name
 as sender or recipient in the Log tab. Settings and pins are remembered per browser
@@ -123,21 +124,19 @@ Focus needs `focusable=true` (pane_id seen in the last cmux tree; stale mappings
 An already-active tab costs zero cmux commands; concurrent clicks queue (503 `busy` past 10s).
 Failures show a short reason on the card for 2.5s
 (`no_cmux`, `not_in_cmux`, `step:<stage>`, `not_selected`, `order_changed`, `busy`).
-Agents on the `cmux` preset (workspace UUID) focus to that workspace's focused pane only,
-not to a specific tab.
-Names dimmed when not running in cmux do nothing.
+Agents on the `cmux` preset focus their workspace's focused pane, not a specific tab.
+Dimmed names (not running in cmux, or headless) do nothing.
 
 With All selected and two or more groups, the list splits into labeled sections —
 blocked agents first with no header, then groups A–Z with Ungrouped last.
 Pinned agents stay at the top of their own group section (Sort ON: pinned first,
 then rank; Sort OFF: pinned first, then server order).
 Blocked cards keep their style and show their group next to the name;
-pinned cards carry no group label; blocked cards stop sticking to the top in this mode.
+pinned cards carry no group label. Blocked cards scroll with the list in this mode.
 Group headers are color bands (deterministic per-group color, Ungrouped gray) and collapse on click or Enter/Space, remembering the folded state per browser; a folded header shows one summary status icon.
 Sections need All + two or more groups (Ungrouped counts); with no blocked agents
 there is no lead row, and a filtered or single-group view stays a plain list.
-A pinned card in a folded group is hidden (it no longer moves up).
-Headers never cover the blocked lead row.
+A pinned card in a folded group is hidden.
 
 ## Notes
 
@@ -146,11 +145,8 @@ Headers never cover the blocked lead row.
   or `localhost:7377` only, checks Origin when present (absent Origin without cross-site
   `Sec-Fetch-Site` is allowed for local curl), and caps the body at 1024 bytes.
   Test against a copy, not the live DB.
-  The focus commands are `focus-window` → `select-workspace` → `focus-pane`,
-  plus `reorder-surface --focus` only when the target pane holds 2+ surfaces
-  (neighbour `--after`/`--before`, never `--index`).
-  Measured with cmux 0.64.25, which has no pure surface-select command
-  (hence the `reorder-surface` no-op usage).
+- **Why `reorder-surface`.** cmux had no command that only selects a surface (measured with 0.64.25),
+  so focus reorders the surface to where it already is.
 - **Fixed port.** `http://127.0.0.1:7377`, no auto-discovery — exits if occupied.
 - **Terminal endpoint.** `GET /term/:name?n=20` returns recent terminal lines as JSON
   (404 `not_found`, 503 `unavailable`). No UI caller yet.
@@ -158,13 +154,17 @@ Headers never cover the blocked lead row.
 
 ## Changelog
 
-### 2026-12-30 (headless badge, tool icons)
+### v0.1.0 (2026-12-30)
+
+First tagged release.
+
+**Headless badge, tool icons**
 
 - Agents started with `--headless` carry a `headless` badge (new `Agent.headless`) and are never focusable.
 - Tool codes (CC, OC, CX, ...) became single-color icons for the 15 tools hcom supports.
   Sources and licenses: [THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md).
 
-### 2026-12-30 (list sync)
+**List sync**
 
 - Pins, order and groups no longer drift: a click on a name no longer freezes the order,
   and structural changes (new or removed agents, group moves, blocked) apply even while reordering waits.
@@ -174,6 +174,12 @@ Headers never cover the blocked lead row.
 - hcom status events refresh the agent list right away instead of waiting for the 2 s poll.
 - Failed cmux or hcom queries keep the last good groups and agents; slow queries can no longer overwrite newer ones.
 - Groups are read from every cmux window.
+- A hung hcom or cmux command can no longer stall the board, and none is left running after shutdown.
+- Moving a card keeps the list's scroll position.
+
+**Demo**
+
+- The demo database opens again; its WAL mode left the demo board empty.
 
 ### 2026-10-07 (Attention header removed)
 
