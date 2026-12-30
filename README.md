@@ -85,7 +85,7 @@ the agent list, the Log tab and the Timeline tab all follow it. The choice is re
   `cmux --id-format both tree --all --json` workspaces and their `panes[].surfaces[].id`).
   A surface shared by workspaces in different groups is treated as a shared dock
   and falls back to directory grouping.
-  Groups are per cmux window: only the window the server was started from is visible.
+  Groups from every open cmux window are read. If a cmux query fails, the last known grouping stays.
 - Agents outside a cmux group, or not running in cmux, are grouped by their working directory.
 - Each agent card shows its working directory (`~`-shortened), hidden in Compact view.
 - A message is shown when its sender or any recipient is in the selected group.
@@ -101,15 +101,16 @@ The header reads **Agents (19)**, or **Agents (5/19)** while a group is selected
 The gear button at the right end of the header opens the list settings:
 
 - **Sort** (default on): blocked → pinned → active → listening → unknown → inactive,
-  most recent activity first within each. Off keeps the server order with blocked and pinned on top.
-  While the pointer or keyboard focus is inside the list, automatic reordering waits;
-  status text still updates.
+  latest status change first within each, so an agent keeps its place while its status stays the same.
+  Off keeps the server order with blocked and pinned on top.
+  Reordering inside a section waits up to 1.5 s after you move the pointer or press a key in the list.
+  New and removed agents, group changes and blocked agents show at once.
 - **Compact** (default off): hides directory, description and history lines.
 - **Clear pins**: shown while any agent is pinned.
 
 The pin button on each card keeps that agent near the top and highlights its name
 as sender or recipient in the Log tab. Settings and pins are remembered per browser
-(pins for agents that disappeared are dropped).
+and stay in sync across open tabs. A pin stays when its agent stops, so a resumed agent is still pinned.
 
 Clicking (or Enter/Space on) an agent's name focuses its cmux terminal
 (`focus-window` → `select-workspace` → `focus-pane`, plus `reorder-surface --focus`
@@ -153,6 +154,17 @@ Headers never cover the blocked lead row.
 - License: MIT.
 
 ## Changelog
+
+### 2026-12-30 (list sync)
+
+- Pins, order and groups no longer drift: a click on a name no longer freezes the order,
+  and structural changes (new or removed agents, group moves, blocked) apply even while reordering waits.
+- Within a status, agents are ordered by when that status began (new `Agent.statusSince`), not by last activity.
+- Pins survive an agent leaving the list, and pins, folded groups, Sort and Compact sync across tabs.
+- A group whose only agent is blocked still counts for section mode, so the sections stay in place.
+- hcom status events refresh the agent list right away instead of waiting for the 2 s poll.
+- Failed cmux or hcom queries keep the last good groups and agents; slow queries can no longer overwrite newer ones.
+- Groups are read from every cmux window.
 
 ### 2026-10-07 (Attention header removed)
 
