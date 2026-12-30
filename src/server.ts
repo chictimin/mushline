@@ -139,8 +139,6 @@ let dbSeeded = false;
 const lastEventAt = new Map<string, string>();
 /** S5. DB 보충 조회를 이미 한 이름. 매 poll 반복 조회를 막는다(실제 DB 는 500MB 규모). */
 const lastEventLookupDone = new Set<string>();
-/* S13. seed 적재로 lastEventAt이 처음 채워진 이름. derive가 한 번 소비한다. */
-const seedFilled = new Set<string>();
 /** S8. 이름별 {status, since}. 목록에서 사라진 이름은 pollAgentsOnce 가 지운다(돌아오면 처음 본 것으로). */
 const statusSinceMap = new Map<string, { status: AgentStatus; since: string | null }>();
 /** 부록 A 순번 6 격리 큐 (SCHEMA §3-12). 화면이 아니라 stderr 로 낸다. */
@@ -325,7 +323,6 @@ function ingest(row: Row, push: boolean) {
     const at = iso(row.timestamp);
     const prev = lastEventAt.get(row.instance);
     if (!prev || prev < at) lastEventAt.set(row.instance, at);
-    if (!push) seedFilled.add(row.instance);
   }
   if (row.type === "message") {
     const m = toMessage(row);
@@ -599,16 +596,12 @@ async function runCmuxFocusStep(args: string[]) {
  */
 /**
  * S5·S13. seed 이력이 닿지 않은 살아 있는 에이전트는 DB에서 마지막 이벤트를 1회만 읽어 채운다.
- * 조회가 성공한 이름(없었던 경우 포함)만 완료로 표시하고, 예외로 실패하면 다음 폴링에서 다시 조회한다.
- * fromLookup은 이번 호출에서 DB 조회가 성공해 값을 얻었는지를 알린다(S13의 statusSince 채움용).
+ * 조회가 성공한 이름(없었던 경우 포함)만 완료로 표시하고, 예외로 실패하면 완료로 표시하지 않고
+ * 다음 폴링에서 다시 조회한다.
  */
-function deriveLastEventAtEx(name: string): { at: string | null; fromLookup: boolean } {
+function deriveLastEventAt(name: string): string | null {
   const hit = lastEventAt.get(name);
-  if (hit) {
-    const fromLookup = seedFilled.has(name);
-    if (fromLookup) seedFilled.delete(name);
-    return { at: hit, fromLookup };
-  }
+  if (hit) return hit;
   // 조회한 이름(없었던 경우 포함)은 다시 묻지 않는다 — 이후 이벤트는 pollDb 의 ingest 가 맵에 넣는다.
   if (db && !lastEventLookupDone.has(name)) {
     try {
@@ -619,19 +612,15 @@ function deriveLastEventAtEx(name: string): { at: string | null; fromLookup: boo
       if (row && row.ts !== null && row.ts !== undefined) {
         const at = iso(row.ts);
         lastEventAt.set(name, at);
-        return { at, fromLookup: true };
+        return at;
       }
-      return { at: null, fromLookup: true };
+      return null;
     } catch (e) {
       console.error(`[mushline] lastEventAt DB 조회 실패 (${name}): ${e instanceof Error ? e.message : String(e)}`);
-      return { at: null, fromLookup: false };
+      return null;
     }
   }
-  return { at: null, fromLookup: false };
-}
-
-function deriveLastEventAt(name: string): string | null {
-  return deriveLastEventAtEx(name).at;
+  return null;
 }
 
 /**
@@ -642,7 +631,6 @@ function statusSinceFor(
   name: string,
   status: AgentStatus,
   lastEventAtVal: string | null,
-  fromLookup = false,
 ): string | null {
   const entry = statusSinceMap.get(name);
   if (!entry) {
@@ -654,8 +642,8 @@ function statusSinceFor(
     entry.since = new Date().toISOString();
     return entry.since;
   }
-  /* S13. 조회 실패 등으로 null로 시작한 것은 같은 상태인 채 S5 조회가 성공하면 한 번 채운다. */
-  if (entry.since === null && fromLookup && lastEventAtVal !== null) {
+  /* S13 확정. null로 시작한 것은 상태가 그대로일 때 lastEventAt이 처음 생기면 어느 경로로 왔든 한 번 채운다. */
+  if (entry.since === null && lastEventAtVal !== null) {
     entry.since = lastEventAtVal;
   }
   return entry.since;
@@ -884,8 +872,7 @@ function agentsFromCli(raw: unknown[], cmux: CmuxSnap): Agent[] {
     const pid = launchPaneId(a.launch_context);
     if (name.length > 0) paneIds.set(name, pid);
     const status = normStatus(a.status);
-    const leRes = deriveLastEventAtEx(name);
-    const le = leRes.at;
+    const le = deriveLastEventAt(name);
     return {
       name,
       tag: nullable(a.tag),
@@ -898,7 +885,7 @@ function agentsFromCli(raw: unknown[], cmux: CmuxSnap): Agent[] {
       ...resolveWorkspace(pid, nullable(a.directory), cmux.groups),
       unreadCount: typeof a.unread_count === "number" ? a.unread_count : 0,
       lastEventAt: le,
-      statusSince: statusSinceFor(name, status, le, leRes.fromLookup),
+      statusSince: statusSinceFor(name, status, le),
       focusable: isFocusable(pid, cmux),
     };
   }).filter((a) => a.name.length > 0);
@@ -925,8 +912,7 @@ function agentsFromDb(cmux: CmuxSnap): Agent[] {
     const pid = launchPaneId(r.launch_context);
     if (name.length > 0) paneIds.set(name, pid);
     const status = normStatus(r.status);
-    const leRes = deriveLastEventAtEx(name);
-    const le = leRes.at;
+    const le = deriveLastEventAt(name);
     return {
       name,
       tag: nullable(r.tag),
@@ -939,7 +925,7 @@ function agentsFromDb(cmux: CmuxSnap): Agent[] {
       ...resolveWorkspace(pid, nullable(r.directory), cmux.groups),
       unreadCount: 0,
       lastEventAt: le,
-      statusSince: statusSinceFor(name, status, le, leRes.fromLookup),
+      statusSince: statusSinceFor(name, status, le),
       focusable: isFocusable(pid, cmux),
     };
   }).filter((a) => a.name.length > 0);
