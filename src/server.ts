@@ -29,6 +29,7 @@ const POLL_MS = 200; // events_v 폴링 (PRD §7)
 const AGENT_POLL_MS = 2000; // hcom list --json 호출
 const HEARTBEAT_MS = 15_000; // SCHEMA §1 — 변화가 없어도 무조건 나간다
 const CLI_TIMEOUT_MS = 5000;
+const CLI_KILL_GRACE_MS = 1000; // S12. SIGTERM 뒤 SIGKILL까지의 유예.
 
 const AGENT_SCHEDULE_MIN_MS = 500; // S4. DB 이벤트 유발 pollAgents 의 최소 간격(쓰로틀+뒤따르는 1회).
 const CMUX_FAIL_LIMIT = 5; // S1. 연속 실패가 이 값에 닿으면 focusable 만 끄고 그룹은 마지막 성공본을 유지한다.
@@ -138,6 +139,8 @@ let dbSeeded = false;
 const lastEventAt = new Map<string, string>();
 /** S5. DB 보충 조회를 이미 한 이름. 매 poll 반복 조회를 막는다(실제 DB 는 500MB 규모). */
 const lastEventLookupDone = new Set<string>();
+/* S13. seed 적재로 lastEventAt이 처음 채워진 이름. derive가 한 번 소비한다. */
+const seedFilled = new Set<string>();
 /** S8. 이름별 {status, since}. 목록에서 사라진 이름은 pollAgentsOnce 가 지운다(돌아오면 처음 본 것으로). */
 const statusSinceMap = new Map<string, { status: AgentStatus; since: string | null }>();
 /** 부록 A 순번 6 격리 큐 (SCHEMA §3-12). 화면이 아니라 stderr 로 낸다. */
@@ -322,6 +325,7 @@ function ingest(row: Row, push: boolean) {
     const at = iso(row.timestamp);
     const prev = lastEventAt.get(row.instance);
     if (!prev || prev < at) lastEventAt.set(row.instance, at);
+    if (!push) seedFilled.add(row.instance);
   }
   if (row.type === "message") {
     const m = toMessage(row);
@@ -469,21 +473,80 @@ async function runCli(
   bin = HCOM_BIN,
   env?: Record<string, string | undefined>,
 ) {
+  /* S12. 제한 시간이 지나면 SIGTERM, 짧은 유예 뒤 SIGKILL을 그룹 전체에 보낸다.
+     자식은 detached로 자기 프로세스 그룹을 가지므로, 손자가 stdout을 잡고 있어도
+     그룹을 죽이고 읽기를 취소해 반드시 시간 안에 실패로 돌아온다. */
   const proc = Bun.spawn([bin, ...args], {
     stdout: "pipe",
     stderr: "pipe",
+    detached: true,
     ...(env !== undefined ? { env } : {}),
   });
-  const timer = setTimeout(() => proc.kill(), timeoutMs);
+  const outChunks: Uint8Array[] = [];
+  const errChunks: Uint8Array[] = [];
+  const outReader = proc.stdout.getReader();
+  const errReader = proc.stderr.getReader();
+  const drain = async (reader: ReadableStreamDefaultReader<Uint8Array>, chunks: Uint8Array[]) => {
+    try {
+      for (;;) {
+        const r = await reader.read();
+        if (r.done) break;
+        if (r.value) chunks.push(r.value);
+      }
+    } catch {}
+  };
+  const outDone = drain(outReader, outChunks);
+  const errDone = drain(errReader, errChunks);
+  const killGroup = (sig: NodeJS.Signals) => {
+    try {
+      process.kill(-proc.pid, sig);
+      return;
+    } catch {}
+    try {
+      proc.kill(sig);
+    } catch {}
+  };
+  let exitedCode: number | null = null;
+  const exitedP = proc.exited.then((c) => {
+    exitedCode = c;
+    return c;
+  });
+  const termTimer = setTimeout(() => {
+    if (exitedCode === null) killGroup("SIGTERM");
+  }, timeoutMs);
+  const killTimer = setTimeout(() => {
+    killGroup("SIGKILL");
+    try {
+      void outReader.cancel();
+    } catch {}
+    try {
+      void errReader.cancel();
+    } catch {}
+  }, timeoutMs + CLI_KILL_GRACE_MS);
+  let drainsDone = false;
+  void Promise.allSettled([outDone, errDone]).then(() => {
+    drainsDone = true;
+  });
   try {
-    const [stdout, stderr, code] = await Promise.all([
-      new Response(proc.stdout).text(),
-      new Response(proc.stderr).text(),
-      proc.exited,
-    ]);
-    return { stdout, stderr, code };
+    await Promise.race([exitedP, Bun.sleep(timeoutMs + CLI_KILL_GRACE_MS + 250)]);
+    // 자식이 죽어도 손자가 파이프를 잡고 있을 수 있으므로 더 기다리지 않고 그룹을 정리한다(S12).
+    await Promise.race([Promise.allSettled([outDone, errDone]), Bun.sleep(250)]);
+    if (!drainsDone) killGroup("SIGKILL");
+    const dec = new TextDecoder();
+    return {
+      stdout: dec.decode(Buffer.concat(outChunks)),
+      stderr: dec.decode(Buffer.concat(errChunks)),
+      code: exitedCode ?? -1,
+    };
   } finally {
-    clearTimeout(timer);
+    clearTimeout(termTimer);
+    clearTimeout(killTimer);
+    try {
+      void outReader.cancel();
+    } catch {}
+    try {
+      void errReader.cancel();
+    } catch {}
   }
 }
 
@@ -513,34 +576,53 @@ async function runCmuxFocusStep(args: string[]) {
  * 역산값은 "마지막 행동 시각"이 아니라 "지금으로부터 얼마 전"의 재구성이므로, 모르면
  * 지어내지 않고 null 을 낸다 (SCHEMA §3-6).
  */
-function deriveLastEventAt(name: string): string | null {
+/**
+ * S5·S13. seed 이력이 닿지 않은 살아 있는 에이전트는 DB에서 마지막 이벤트를 1회만 읽어 채운다.
+ * 조회가 성공한 이름(없었던 경우 포함)만 완료로 표시하고, 예외로 실패하면 다음 폴링에서 다시 조회한다.
+ * fromLookup은 이번 호출에서 DB 조회가 성공해 값을 얻었는지를 알린다(S13의 statusSince 채움용).
+ */
+function deriveLastEventAtEx(name: string): { at: string | null; fromLookup: boolean } {
   const hit = lastEventAt.get(name);
-  if (hit) return hit;
-  // S5. seed 이력이 닿지 않은 살아 있는 에이전트는 DB 에서 그 이름의 마지막 이벤트를 1회만 읽어 채운다.
+  if (hit) {
+    const fromLookup = seedFilled.has(name);
+    if (fromLookup) seedFilled.delete(name);
+    return { at: hit, fromLookup };
+  }
   // 조회한 이름(없었던 경우 포함)은 다시 묻지 않는다 — 이후 이벤트는 pollDb 의 ingest 가 맵에 넣는다.
   if (db && !lastEventLookupDone.has(name)) {
-    lastEventLookupDone.add(name);
     try {
       const row = db
         .query("SELECT MAX(timestamp) AS ts FROM events_v WHERE instance = ?")
         .get(name) as { ts: string | number | null } | null;
+      lastEventLookupDone.add(name);
       if (row && row.ts !== null && row.ts !== undefined) {
         const at = iso(row.ts);
         lastEventAt.set(name, at);
-        return at;
+        return { at, fromLookup: true };
       }
+      return { at: null, fromLookup: true };
     } catch (e) {
       console.error(`[mushline] lastEventAt DB 조회 실패 (${name}): ${e instanceof Error ? e.message : String(e)}`);
+      return { at: null, fromLookup: false };
     }
   }
-  return null;
+  return { at: null, fromLookup: false };
+}
+
+function deriveLastEventAt(name: string): string | null {
+  return deriveLastEventAtEx(name).at;
 }
 
 /**
  * S8. 처음 본 에이전트는 그때의 lastEventAt 으로 고정하고, 이후 status 값이 바뀐 것을
  * 확인한 시각으로만 갱신한다. 같은 status 에서 이벤트가 더 와도 값은 그대로다.
  */
-function statusSinceFor(name: string, status: AgentStatus, lastEventAtVal: string | null): string | null {
+function statusSinceFor(
+  name: string,
+  status: AgentStatus,
+  lastEventAtVal: string | null,
+  fromLookup = false,
+): string | null {
   const entry = statusSinceMap.get(name);
   if (!entry) {
     statusSinceMap.set(name, { status, since: lastEventAtVal });
@@ -550,6 +632,10 @@ function statusSinceFor(name: string, status: AgentStatus, lastEventAtVal: strin
     entry.status = status;
     entry.since = new Date().toISOString();
     return entry.since;
+  }
+  /* S13. 조회 실패 등으로 null로 시작한 것은 같은 상태인 채 S5 조회가 성공하면 한 번 채운다. */
+  if (entry.since === null && fromLookup && lastEventAtVal !== null) {
+    entry.since = lastEventAtVal;
   }
   return entry.since;
 }
@@ -777,7 +863,8 @@ function agentsFromCli(raw: unknown[], cmux: CmuxSnap): Agent[] {
     const pid = launchPaneId(a.launch_context);
     if (name.length > 0) paneIds.set(name, pid);
     const status = normStatus(a.status);
-    const le = deriveLastEventAt(name);
+    const leRes = deriveLastEventAtEx(name);
+    const le = leRes.at;
     return {
       name,
       tag: nullable(a.tag),
@@ -790,7 +877,7 @@ function agentsFromCli(raw: unknown[], cmux: CmuxSnap): Agent[] {
       ...resolveWorkspace(pid, nullable(a.directory), cmux.groups),
       unreadCount: typeof a.unread_count === "number" ? a.unread_count : 0,
       lastEventAt: le,
-      statusSince: statusSinceFor(name, status, le),
+      statusSince: statusSinceFor(name, status, le, leRes.fromLookup),
       focusable: isFocusable(pid, cmux),
     };
   }).filter((a) => a.name.length > 0);
@@ -817,7 +904,8 @@ function agentsFromDb(cmux: CmuxSnap): Agent[] {
     const pid = launchPaneId(r.launch_context);
     if (name.length > 0) paneIds.set(name, pid);
     const status = normStatus(r.status);
-    const le = deriveLastEventAt(name);
+    const leRes = deriveLastEventAtEx(name);
+    const le = leRes.at;
     return {
       name,
       tag: nullable(r.tag),
@@ -830,7 +918,7 @@ function agentsFromDb(cmux: CmuxSnap): Agent[] {
       ...resolveWorkspace(pid, nullable(r.directory), cmux.groups),
       unreadCount: 0,
       lastEventAt: le,
-      statusSince: statusSinceFor(name, status, le),
+      statusSince: statusSinceFor(name, status, le, leRes.fromLookup),
       focusable: isFocusable(pid, cmux),
     };
   }).filter((a) => a.name.length > 0);
