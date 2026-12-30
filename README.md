@@ -108,6 +108,9 @@ The gear button at the right end of the header opens the list settings:
 - **Compact** (default off): hides directory, description and history lines.
 - **Clear pins**: shown while any agent is pinned.
 
+Each card shows its tool as a single-color icon (hover for the name; unknown tools keep a two-letter code).
+Agents running without a terminal carry a `headless` badge, and clicking their name does nothing.
+
 The pin button on each card keeps that agent near the top and highlights its name
 as sender or recipient in the Log tab. Settings and pins are remembered per browser
 and stay in sync across open tabs. A pin stays when its agent stops, so a resumed agent is still pinned.
@@ -154,6 +157,12 @@ Headers never cover the blocked lead row.
 - License: MIT.
 
 ## Changelog
+
+### 2026-12-30 (headless badge, tool icons)
+
+- Agents started with `--headless` carry a `headless` badge (new `Agent.headless`) and are never focusable.
+- Tool codes (CC, OC, CX, ...) became single-color icons for the 15 tools hcom supports.
+  Sources and licenses: [THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md).
 
 ### 2026-12-30 (list sync)
 

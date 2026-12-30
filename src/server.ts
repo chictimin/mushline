@@ -72,6 +72,8 @@ interface Agent {
   statusSince: string | null;
   /** R6. pane_id 가 직전 poll 의 tree 에 surface 또는 workspace 로 있으면 true. */
   focusable: boolean;
+  /** H1. headless 로 뜬 에이전트. CLI 는 list 의 headless, DB 폴백은 instances.background=1. 필드 없으면 false. */
+  headless: boolean;
 }
 interface Activity {
   id: string;
@@ -873,6 +875,7 @@ function agentsFromCli(raw: unknown[], cmux: CmuxSnap): Agent[] {
     if (name.length > 0) paneIds.set(name, pid);
     const status = normStatus(a.status);
     const le = deriveLastEventAt(name);
+    const headless = a.headless === true;
     return {
       name,
       tag: nullable(a.tag),
@@ -886,7 +889,8 @@ function agentsFromCli(raw: unknown[], cmux: CmuxSnap): Agent[] {
       unreadCount: typeof a.unread_count === "number" ? a.unread_count : 0,
       lastEventAt: le,
       statusSince: statusSinceFor(name, status, le),
-      focusable: isFocusable(pid, cmux),
+      headless,
+      focusable: !headless && isFocusable(pid, cmux), // H1. headless 면 focusable 은 항상 false.
     };
   }).filter((a) => a.name.length > 0);
   agentPaneIds = paneIds;
@@ -895,17 +899,25 @@ function agentsFromCli(raw: unknown[], cmux: CmuxSnap): Agent[] {
 
 function agentsFromDb(cmux: CmuxSnap): Agent[] {
   if (!db) return [];
-  let rows: Array<Record<string, unknown>>;
-  try {
-    rows = db
-      .query("SELECT name, tag, tool, status, status_context, status_detail, directory, launch_context FROM instances")
-      .all() as Array<Record<string, unknown>>;
-  } catch {
-    // 구스키마 DB(fixtures/hcom-min.sql 원형)에는 launch_context 가 없다 — 나머지 컬럼만 읽는다.
-    rows = db
-      .query("SELECT name, tag, tool, status, status_context, status_detail, directory FROM instances")
-      .all() as Array<Record<string, unknown>>;
+  // 구스키마 DB(fixtures/hcom-min.sql 원형)에는 launch_context·background 컬럼이 없을 수 있다.
+  // 네 단계로 물러나며 읽는다 — 컬럼이 없으면 그 필드는 비거나 false 다(H1).
+  const selects = [
+    "SELECT name, tag, tool, status, status_context, status_detail, directory, launch_context, background FROM instances",
+    "SELECT name, tag, tool, status, status_context, status_detail, directory, launch_context FROM instances",
+    "SELECT name, tag, tool, status, status_context, status_detail, directory, background FROM instances",
+    "SELECT name, tag, tool, status, status_context, status_detail, directory FROM instances",
+  ];
+  let rows: Array<Record<string, unknown>> | null = null;
+  let lastError: unknown = null;
+  for (const sql of selects) {
+    try {
+      rows = db.query(sql).all() as Array<Record<string, unknown>>;
+      break;
+    } catch (e) {
+      lastError = e;
+    }
   }
+  if (!rows) throw lastError ?? new Error("instances 조회 실패");
   const paneIds = new Map<string, string | null>();
   const list = rows.map((r) => {
     const name = String(r.name ?? "");
@@ -913,6 +925,7 @@ function agentsFromDb(cmux: CmuxSnap): Agent[] {
     if (name.length > 0) paneIds.set(name, pid);
     const status = normStatus(r.status);
     const le = deriveLastEventAt(name);
+    const headless = r.background === 1 || r.background === true;
     return {
       name,
       tag: nullable(r.tag),
@@ -926,7 +939,8 @@ function agentsFromDb(cmux: CmuxSnap): Agent[] {
       unreadCount: 0,
       lastEventAt: le,
       statusSince: statusSinceFor(name, status, le),
-      focusable: isFocusable(pid, cmux),
+      headless,
+      focusable: !headless && isFocusable(pid, cmux), // H1. headless 면 focusable 은 항상 false.
     };
   }).filter((a) => a.name.length > 0);
   agentPaneIds = paneIds;
