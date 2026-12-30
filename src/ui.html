@@ -432,6 +432,21 @@
     background: var(--border-strong);
     margin-right: 6px;
   }
+  /* M6 H2: headless 외곽선 뱃지. 도구 뱃지 옆에 두고 줄이지 않는다.
+     Compact에서도 보인다. 폭이 좁아지면 긴 이름이 먼저 말줄임된다. */
+  .agent .hlbadge {
+    flex: none;
+    display: inline-flex;
+    align-items: center;
+    font-size: 10px;
+    letter-spacing: 0.02em;
+    line-height: 1.5;
+    color: var(--muted);
+    border: 1px solid var(--border-strong);
+    border-radius: 4px;
+    padding: 0 4px;
+    white-space: nowrap;
+  }
   .agent .sglyph { flex: none; font-size: 11px; }
   .sg-active { color: var(--ok); }
   .sg-listening { color: var(--warn); }
@@ -1702,7 +1717,9 @@
   /* M4: focusable===false면 비활성 표시 + role/tabindex 제거(키보드 POST 차단).
      focusable 필드 누락(구 서버·하네스 합성)은 클릭 가능 취급. */
   function syncFocusState(card, node, a) {
-    if (a.focusable === false) {
+    /* M6 H1: headless면 포커스할 터미널이 없다. 서버가 focusable=false를
+       보장하지만, UI에서도 headless를 비활성으로 취급한다. */
+    if (a.focusable === false || a.headless === true) {
       node.removeAttribute("role");
       node.removeAttribute("tabindex");
       node.classList.add("nofocus");
@@ -1715,6 +1732,8 @@
       node.removeAttribute("title");
       card._focusable = true;
     }
+    /* M6 H2: headless 이름 title이 우선한다. */
+    if (a.headless === true) node.title = "Headless — no terminal";
   }
 
   /* M4: 이름 클릭 → POST /focus {name: data-agent(base_name)}. 표시 텍스트 금지.
@@ -1847,8 +1866,10 @@
     wrap._who = who;
     wrap._st = st;
     wrap._badge = null;
+    wrap._hlbadge = null;
 
     syncToolBadge(wrap, a);
+    syncHeadlessBadge(wrap, a);
     syncDirDesc(wrap, a);
 
     var cur = document.createElement("span");
@@ -1879,11 +1900,35 @@
     if (!wrap._badge) {
       wrap._badge = document.createElement("span");
       wrap._badge.className = "tool";
-      wrap._who.appendChild(wrap._badge);
+      /* H2: headless 뱃지가 먼저 있으면 그 앞에 넣어 도구 뱃지 옆 순서를 지킨다. */
+      if (wrap._hlbadge && wrap._hlbadge.parentNode === wrap._who) {
+        wrap._who.insertBefore(wrap._badge, wrap._hlbadge);
+      } else {
+        wrap._who.appendChild(wrap._badge);
+      }
     }
     wrap._badge.setAttribute("data-tool", esc(a.tool));
     wrap._badge.textContent = abbr;
     wrap._badge.title = esc(a.tool);
+  }
+
+  /* M6 H1/H2: headless===true일 때만 외곽선 뱃지 "headless"를 도구 뱃지 옆에 둔다.
+     필드 없음(구 서버·합성 픽스처)은 false 취급. 이름 title은 syncFocusState가 맡는다. */
+  function syncHeadlessBadge(wrap, a) {
+    if (a.headless === true) {
+      if (!wrap._hlbadge) {
+        wrap._hlbadge = document.createElement("span");
+        wrap._hlbadge.className = "hlbadge";
+        wrap._hlbadge.textContent = "headless";
+        wrap._hlbadge.title = "Headless — no terminal";
+      }
+      var anchor = (wrap._badge && wrap._badge.parentNode === wrap._who) ? wrap._badge : wrap._aname;
+      if (anchor && anchor.nextSibling !== wrap._hlbadge) {
+        wrap._who.insertBefore(wrap._hlbadge, anchor.nextSibling);
+      }
+    } else if (wrap._hlbadge && wrap._hlbadge.parentNode) {
+      wrap._hlbadge.parentNode.removeChild(wrap._hlbadge);
+    }
   }
 
   function syncDirDesc(wrap, a) {
@@ -1955,6 +2000,7 @@
     el._aname.textContent = displayNameOf(a);
     syncFocusState(el, el._aname, a);
     syncToolBadge(el, a);
+    syncHeadlessBadge(el, a);
     el._st.className = "st st-" + esc(a.status);
     el._st.textContent = esc(a.status);
     refreshPinBtn(el._pin, a.name);
