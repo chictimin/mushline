@@ -13,7 +13,7 @@
 --
 -- 절대로 ~/.hcom/hcom.db 를 대상으로 실행하지 않는다.
 
-PRAGMA journal_mode = WAL;
+-- No WAL here: mushline opens the DB read-only, and a WAL file without its -wal/-shm cannot be opened that way.
 
 CREATE TABLE IF NOT EXISTS events (
     id        INTEGER PRIMARY KEY AUTOINCREMENT,
