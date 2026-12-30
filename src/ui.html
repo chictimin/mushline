@@ -1459,7 +1459,9 @@
       } else if (document.contains(d.el)) {
         target = d.el;
       }
-      if (target) target.focus();
+      /* preventScroll: 복원이 리스트 스크롤 위치를 끌어당기지 않게 한다.
+         재배치로 카드가 멀리 이동해도 사용자가 보던 위치를 유지한다(U7 복원은 그대로). */
+      if (target) target.focus({ preventScroll: true });
     } catch (e) { /* 무시 */ }
   }
 
@@ -1478,6 +1480,8 @@
   }
   state.rendering = true;
   var focusDesc = captureFocusDesc();
+  /* F2 수정: 재배치·앵커링이 리스트 스크롤을 끌지 않게 렌더 전 위치를 기억한다. */
+  var scrollTopBefore = agentList.scrollTop;
   try {
     var plan = computeSections();
     var list;
@@ -1672,6 +1676,8 @@
   } finally {
     state.rendering = false;
     restoreFocusDesc(focusDesc);
+    /* F2 수정: 사용자가 보던 스크롤 위치를 렌더 후에도 그대로 둔다(콘텐츠가 줄면 브라우저가 클램프). */
+    if (agentList.scrollTop !== scrollTopBefore) agentList.scrollTop = scrollTopBefore;
   }
   }
 
