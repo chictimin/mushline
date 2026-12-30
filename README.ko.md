@@ -7,7 +7,7 @@
 이름 클릭으로 포커스를 옮기는 기능만 예외이며 그 외에는 읽기 전용이다. Bun ≥ 1.3과 hcom CLI가 필요하며,
 폴링과 포커스를 위해 hcom/cmux 서브프로세스를 호출한다.
 
-![mushline 스크린샷](assets/screenshot.png)
+<img src="assets/screenshot.png" alt="mushline 보드: 위에는 메시지 로그, 아래에는 그룹으로 묶인 에이전트 목록" width="360">
 
 ## 요구 사항
 

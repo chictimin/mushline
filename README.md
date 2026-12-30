@@ -7,7 +7,7 @@ Top: message stream. Bottom: agent status. Single Bun server (Bun + SSE), no bui
 Read-only except click-to-focus (cmux focus commands). Requires Bun ≥ 1.3 and the hcom CLI;
 it shells out to hcom/cmux subprocesses for polling and focus.
 
-![mushline screenshot](assets/screenshot.png)
+<img src="assets/screenshot.png" alt="mushline board: message log on top, agents grouped below" width="360">
 
 ## Requirements
 
