@@ -1028,7 +1028,7 @@
     members.sort(function (a, b) {
       var r = agentRank(a) - agentRank(b);
       if (r !== 0) return r;
-      var t = cmpLastEventDesc(a.lastEventAt, b.lastEventAt);
+      var t = cmpSinceDesc(a, b);
       if (t !== 0) return t;
       return a.name < b.name ? -1 : (a.name > b.name ? 1 : 0);
     });
@@ -1271,7 +1271,7 @@
   wsFilter.addEventListener("change", function () { setWs(wsFilter.value); });
 
   /* M3 활동순: blocked → pinned → active → listening → unknown → inactive,
-     동률은 lastEventAt 내림차순(null은 뒤), 다음 name 오름차순. */
+     동률은 statusSince 내림차순(null은 뒤), 다음 name 오름차순(U8). */
   function agentRank(a) {
     if (a.status === "blocked") return 0;
     if (state.pins[a.name]) return 1;
@@ -1280,8 +1280,12 @@
     if (a.status === "unknown") return 4;
     return 5;
   }
-  /* 내림차순 비교. null·undefined·""은 뒤. 같으면 0. */
-  function cmpLastEventDesc(x, y) {
+  /* M6 U8: 같은 순위 안 정렬 키는 statusSince 내림차순(null은 뒤).
+     필드가 없는 구버전 서버에서만 lastEventAt으로 대신한다.
+     lastEventAt 자체는 정렬에 쓰지 않는다(상태가 바뀔 때만 이동). */
+  function cmpSinceDesc(a, b) {
+    var x = (a.statusSince !== undefined) ? a.statusSince : a.lastEventAt;
+    var y = (b.statusSince !== undefined) ? b.statusSince : b.lastEventAt;
     var nx = (x === null || x === undefined || x === "");
     var ny = (y === null || y === undefined || y === "");
     if (nx && ny) return 0;
@@ -1309,7 +1313,7 @@
     vis.sort(function (a, b) {
       var r = agentRank(a) - agentRank(b);
       if (r !== 0) return r;
-      var t = cmpLastEventDesc(a.lastEventAt, b.lastEventAt);
+      var t = cmpSinceDesc(a, b);
       if (t !== 0) return t;
       return a.name < b.name ? -1 : (a.name > b.name ? 1 : 0);
     });
