@@ -228,14 +228,19 @@ type Row = {
 };
 
 function openDb(): boolean {
+  let handle: Database | null = null;
   try {
     // mode=ro — 쓰기 가능성을 URI 수준에서 닫는다 (SCHEMA §3-7).
-    const handle = new Database(`file:${DB_PATH}?mode=ro`, { readonly: true });
+    handle = new Database(`file:${DB_PATH}?mode=ro`, { readonly: true });
     handle.query("SELECT 1 FROM events_v LIMIT 1").get(); // 열리는 것과 읽히는 것은 다르다
     db = handle;
     dbError = null;
     return true;
   } catch (e) {
+    // S10. 실패하면 열었던 핸들을 닫는다. 안 닫으면 재시도마다 핸들이 쌓인다.
+    try {
+      handle?.close();
+    } catch {}
     db = null;
     dbError = e instanceof Error ? e.message : String(e);
     return false;
@@ -343,8 +348,13 @@ function ingest(row: Row, push: boolean) {
  * 메시지는 보낸 쪽이나 받은 쪽(delivered_to·mentions) 중 하나라도 살아 있거나, **최근 24시간** 안이면
  * 싣는다. 살아 있는 에이전트끼리 대화가 없으면 로그 탭이 통째로 비기 때문이다.
  */
-function seedBuffers(alive: Set<string>) {
-  if (!db) return;
+/** S9. 성공하면 true. 실패하면 false 를 돌려 호출자가 완료로 치지 않고 다음 주기에 다시 seed 한다. */
+function seedBuffers(alive: Set<string>): boolean {
+  if (!db) return false;
+  // 재시도 시 직전 시도의 부분 이력이 중복으로 실리지 않게 비우고 시작한다.
+  // seed 성공 전에는 이어 읽기가 막혀 있어 버퍼에는 seed 시도분만 들어 있다.
+  activities.length = 0;
+  messages.length = 0;
   try {
     const names = [...alive];
     const ph = names.map(() => "?").join(",");
@@ -375,8 +385,17 @@ function seedBuffers(alive: Set<string>) {
     for (const r of [...acts, ...msgs].sort((a, b) => a.id - b.id)) ingest(r, false);
     const max = db.query("SELECT MAX(id) AS m FROM events_v").get() as { m: number | null };
     lastRowId = max?.m ?? 0;
+    // S11. 늦은 seed가 끝나면 이미 접속한 브라우저에도 이력을 전달한다.
+    // (신규 접속자는 eventsResponse가 버퍼를 재생하므로, 기동 seed 때는 접속자가 없어 무동작이다.)
+    const backlog = [
+      ...activities.map((a) => ["activity", a] as const),
+      ...messages.map((m) => ["message", m] as const),
+    ].sort((x, y) => seqOf(x[1].id) - seqOf(y[1].id));
+    for (const [event, payload] of backlog) broadcast(event, { v: SCHEMA_V, ...payload });
+    return true;
   } catch (e) {
     dbError = e instanceof Error ? e.message : String(e);
+    return false;
   }
 }
 
@@ -394,18 +413,23 @@ function aliveNames(): Set<string> {
 }
 
 function pollDb() {
+  if (!dbSeeded) {
+    // S7·S9. seed에 성공하기 전에는 이어 읽기를 시작하지 않는다(전체 이력 재생 금지).
+    // 실패하면 완료로 표시하지 않고 다음 주기에 다시 seed 한다.
+    if (!db && !openDb()) {
+      recomputeHealth();
+      return;
+    }
+    if (seedBuffers(aliveNames())) dbSeeded = true;
+    recomputeHealth();
+    return;
+  }
   if (!db) {
     if (!openDb()) {
       recomputeHealth();
       return;
     }
-    if (!dbSeeded) {
-      // S7. 기동 때 못 열었던 DB 가 이제 열렸다. 처음부터 재생하지 않고 seed 한 뒤(MAX id) 이어 읽는다.
-      seedBuffers(aliveNames());
-      dbSeeded = true;
-      recomputeHealth();
-      return;
-    }
+    // seed 완료 뒤 다시 여는 경우(S7): lastRowId부터 이어 읽는다.
   }
   try {
     const rows = db!
@@ -1378,9 +1402,8 @@ openDb();
 // seed 전에 에이전트를 먼저 받아 "살아 있는" 집합을 만든다. instances 이름을 합치는 것은
 // --db-path 로 사본·픽스처를 볼 때 CLI 목록(실제 hcom)과 DB 가 다르기 때문이다.
 await pollAgents();
-seedBuffers(aliveNames());
-// S7. DB 가 열린 채로 seed 했을 때만 완료로 친다. 못 열었으면 pollDb 의 늦은 seed 가 맡는다.
-if (db) dbSeeded = true;
+// S7·S9. seed까지 성공했을 때만 완료로 친다. 못 열었거나 seed가 실패했으면 pollDb가 맡는다.
+if (db && seedBuffers(aliveNames())) dbSeeded = true;
 recomputeHealth();
 
 try {
