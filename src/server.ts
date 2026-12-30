@@ -67,6 +67,8 @@ interface Agent {
   workspaceLabel: string | null;
   unreadCount: number;
   lastEventAt: string | null;
+  /** S8. 이 status 가 시작된 시각(ISO). UI 정렬 전용 — 처음 본 에이전트는 그때의 lastEventAt, 이후 status 변동 확인 시각으로만 갱신한다. */
+  statusSince: string | null;
   /** R6. pane_id 가 직전 poll 의 tree 에 surface 또는 workspace 로 있으면 true. */
   focusable: boolean;
 }
@@ -136,6 +138,8 @@ let dbSeeded = false;
 const lastEventAt = new Map<string, string>();
 /** S5. DB 보충 조회를 이미 한 이름. 매 poll 반복 조회를 막는다(실제 DB 는 500MB 규모). */
 const lastEventLookupDone = new Set<string>();
+/** S8. 이름별 {status, since}. 목록에서 사라진 이름은 pollAgentsOnce 가 지운다(돌아오면 처음 본 것으로). */
+const statusSinceMap = new Map<string, { status: AgentStatus; since: string | null }>();
 /** 부록 A 순번 6 격리 큐 (SCHEMA §3-12). 화면이 아니라 stderr 로 낸다. */
 let isolatedCount = 0;
 
@@ -509,6 +513,24 @@ function deriveLastEventAt(name: string): string | null {
 }
 
 /**
+ * S8. 처음 본 에이전트는 그때의 lastEventAt 으로 고정하고, 이후 status 값이 바뀐 것을
+ * 확인한 시각으로만 갱신한다. 같은 status 에서 이벤트가 더 와도 값은 그대로다.
+ */
+function statusSinceFor(name: string, status: AgentStatus, lastEventAtVal: string | null): string | null {
+  const entry = statusSinceMap.get(name);
+  if (!entry) {
+    statusSinceMap.set(name, { status, since: lastEventAtVal });
+    return lastEventAtVal;
+  }
+  if (entry.status !== status) {
+    entry.status = status;
+    entry.since = new Date().toISOString();
+    return entry.since;
+  }
+  return entry.since;
+}
+
+/**
  * cmux workspace UUID → 소속 그룹 이름, 그리고 각 워크스페이스의
  * panes[].surfaces[].id (surface UUID) → 소속 그룹 이름. hcom cmuxtab 프리셋으로
  * 뜬 에이전트의 `launch_context.pane_id` 는 workspace UUID 가 아니라 surface UUID다(실측).
@@ -730,18 +752,21 @@ function agentsFromCli(raw: unknown[], cmux: CmuxSnap): Agent[] {
     const name = (nullable(a.base_name) ?? nullable(a.name) ?? "").trim();
     const pid = launchPaneId(a.launch_context);
     if (name.length > 0) paneIds.set(name, pid);
+    const status = normStatus(a.status);
+    const le = deriveLastEventAt(name);
     return {
       name,
       tag: nullable(a.tag),
       tool: nullable(a.tool),
-      status: normStatus(a.status),
+      status,
       statusContext: nullable(a.status_context),
       statusDetail: nullable(a.status_detail),
       description: nullable(a.description),
       directory: nullable(a.directory),
       ...resolveWorkspace(pid, nullable(a.directory), cmux.groups),
       unreadCount: typeof a.unread_count === "number" ? a.unread_count : 0,
-      lastEventAt: deriveLastEventAt(name),
+      lastEventAt: le,
+      statusSince: statusSinceFor(name, status, le),
       focusable: isFocusable(pid, cmux),
     };
   }).filter((a) => a.name.length > 0);
@@ -767,18 +792,21 @@ function agentsFromDb(cmux: CmuxSnap): Agent[] {
     const name = String(r.name ?? "");
     const pid = launchPaneId(r.launch_context);
     if (name.length > 0) paneIds.set(name, pid);
+    const status = normStatus(r.status);
+    const le = deriveLastEventAt(name);
     return {
       name,
       tag: nullable(r.tag),
       tool: nullable(r.tool),
-      status: normStatus(r.status),
+      status,
       statusContext: nullable(r.status_context),
       statusDetail: nullable(r.status_detail),
       description: null, // instances 에는 없다. 모르면 null 이고 지어내지 않는다.
       directory: nullable(r.directory),
       ...resolveWorkspace(pid, nullable(r.directory), cmux.groups),
       unreadCount: 0,
-      lastEventAt: deriveLastEventAt(name),
+      lastEventAt: le,
+      statusSince: statusSinceFor(name, status, le),
       focusable: isFocusable(pid, cmux),
     };
   }).filter((a) => a.name.length > 0);
@@ -815,6 +843,12 @@ async function pollAgentsOnce() {
     } else {
       next = agents;
     }
+  }
+
+  // S8. 목록에서 사라진 이름은 잊는다 — 돌아오면 처음 본 것으로 다룬다.
+  const present = new Set((next ?? []).map((a) => a.name));
+  for (const tracked of [...statusSinceMap.keys()]) {
+    if (!present.has(tracked)) statusSinceMap.delete(tracked);
   }
 
   const key = JSON.stringify(next);
